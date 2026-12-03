@@ -860,30 +860,95 @@ Qualquer ajuste que precisar, estamos por aqui!
     return urgentArtOrders.filter(s => matchesUrgentDeadline(s, urgentMaxDays));
   }, [urgentArtOrders, urgentMaxDays]);
 
+  const normalizeUrgentText = (str?: string) =>
+    (str || '')
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toLowerCase()
+      .trim();
+
   const searchedUrgentArtOrders = useMemo(() => {
     const raw = urgentSearchTerm.trim();
     if (!raw) return displayedUrgentArtOrders;
 
-    const normalize = (str?: string) =>
-      (str || '')
-        .normalize('NFD')
-        .replace(/[\u0300-\u036f]/g, '')
-        .toLowerCase()
-        .trim();
-
-    const normQuery = normalize(raw);
+    const normQuery = normalizeUrgentText(raw);
     const words = normQuery.split(/\s+/).filter(Boolean);
 
     return displayedUrgentArtOrders.filter((sale) => {
       const itemsText = (sale.itens || [])
-        .map(it => `${it.produtoNome || ''} ${it.corSelecionada || ''}`)
+        .map(it => `${it.produtoNome || it.nome || ''} ${it.corSelecionada || ''}`)
         .join(' ');
-      const haystack = normalize(
+      const haystack = normalizeUrgentText(
         `${sale.cliente || ''} ${sale.numeroPedido || ''} ${sale.produtoNome || ''} ${itemsText} ${sale.observacoesDesign || ''}`
       );
       return words.every(w => haystack.includes(w));
     });
   }, [displayedUrgentArtOrders, urgentSearchTerm]);
+
+  // Soma automática das unidades do produto pesquisado nos pedidos urgentes pendentes exibidos
+  const urgentSearchQuantitySummary = useMemo(() => {
+    const raw = urgentSearchTerm.trim();
+    if (!raw || searchedUrgentArtOrders.length === 0) return null;
+
+    const normQuery = normalizeUrgentText(raw);
+    const words = normQuery.split(/\s+/).filter(Boolean);
+
+    let matchedProductUnits = 0;
+    let allItemsUnits = 0;
+    const perSaleMatchedQty: Record<string, number> = {};
+    const breakdownMap = new Map<string, { key: string; label: string; qty: number }>();
+
+    const addToBreakdown = (name: string, color: string | undefined, qty: number) => {
+      const cleanName = (name || 'Produto').trim();
+      const cleanColor = color?.trim();
+      const label = cleanColor ? `${cleanName} (${cleanColor})` : cleanName;
+      const key = normalizeUrgentText(label);
+      const existing = breakdownMap.get(key);
+      if (existing) {
+        existing.qty += qty;
+      } else {
+        breakdownMap.set(key, { key, label, qty });
+      }
+    };
+
+    for (const sale of searchedUrgentArtOrders) {
+      let saleMatched = 0;
+      if (sale.itens && sale.itens.length > 0) {
+        for (const it of sale.itens) {
+          const qty = Number(it.quantidade) || 0;
+          allItemsUnits += qty;
+          const itemText = normalizeUrgentText(`${it.produtoNome || it.nome || ''} ${it.corSelecionada || ''}`);
+          if (words.every(w => itemText.includes(w))) {
+            matchedProductUnits += qty;
+            saleMatched += qty;
+            addToBreakdown(it.produtoNome || it.nome || sale.produtoNome, it.corSelecionada, qty);
+          }
+        }
+      } else {
+        const qty = Number(sale.quantidade) || 0;
+        allItemsUnits += qty;
+        const itemText = normalizeUrgentText(sale.produtoNome || '');
+        if (words.every(w => itemText.includes(w))) {
+          matchedProductUnits += qty;
+          saleMatched += qty;
+          addToBreakdown(sale.produtoNome, undefined, qty);
+        }
+      }
+      if (saleMatched > 0) {
+        perSaleMatchedQty[sale.id] = saleMatched;
+      }
+    }
+
+    const breakdown = Array.from(breakdownMap.values()).sort((a, b) => b.qty - a.qty);
+    const matchedByProduct = matchedProductUnits > 0;
+
+    return {
+      totalUnits: matchedByProduct ? matchedProductUnits : allItemsUnits,
+      matchedByProduct,
+      breakdown,
+      perSaleMatchedQty
+    };
+  }, [searchedUrgentArtOrders, urgentSearchTerm]);
 
   // Artes finalizadas/enviadas em que o cliente ainda não aprovou o layout (+24h / +48h)
   const pendingApprovalOrders = useMemo(() => {
@@ -1417,14 +1482,14 @@ Qualquer ajuste que precisar, estamos por aqui!
           {/* Chips interativos de pedidos urgentes */}
           <div className="space-y-2.5 pt-2 border-t border-red-500/20 relative z-10">
             {/* Barra de pesquisa rápida dentro dos pedidos urgentes (produto, cliente, nº) */}
-            <div className="flex flex-col sm:flex-row sm:items-center gap-2">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
               <div className="relative flex-1 max-w-md">
                 <Search className="h-3.5 w-3.5 text-red-300/70 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
                 <input
                   type="text"
                   value={urgentSearchTerm}
                   onChange={(e) => setUrgentSearchTerm(e.target.value)}
-                  placeholder="Pesquisar nos urgentes (ex: copo, porcelana, bolsa, cliente)..."
+                  placeholder="Pesquisar nos urgentes (ex: gin, copo, porcelana, bolsa)..."
                   autoComplete="off"
                   className="w-full pl-9 pr-8 py-1.5 bg-zinc-950/90 border border-red-500/30 focus:border-amber-400 focus:ring-1 focus:ring-amber-400/30 rounded-xl text-xs text-zinc-100 placeholder-zinc-500 focus:outline-none transition-colors"
                 />
@@ -1440,11 +1505,46 @@ Qualquer ajuste que precisar, estamos por aqui!
                 )}
               </div>
               {urgentSearchTerm.trim() !== '' && (
-                <span className="text-[10.5px] font-mono font-bold text-amber-300 bg-amber-500/15 border border-amber-500/30 px-2.5 py-1 rounded-lg w-fit">
-                  {searchedUrgentArtOrders.length} {searchedUrgentArtOrders.length === 1 ? 'pedido encontrado' : 'pedidos encontrados'}
-                </span>
+                <div className="flex flex-wrap items-center gap-2 sm:ml-auto">
+                  <span className="text-[10.5px] font-mono font-bold text-amber-300 bg-amber-500/15 border border-amber-500/30 px-2.5 py-1 rounded-lg w-fit">
+                    {searchedUrgentArtOrders.length} {searchedUrgentArtOrders.length === 1 ? 'pedido encontrado' : 'pedidos encontrados'}
+                  </span>
+                  {urgentSearchQuantitySummary && (
+                    <span
+                      title={
+                        urgentSearchQuantitySummary.breakdown.length > 0
+                          ? urgentSearchQuantitySummary.breakdown
+                              .map(b => `${b.label}: ${b.qty.toLocaleString('pt-BR')} un.`)
+                              .join('\n')
+                          : 'Soma das unidades nos pedidos filtrados'
+                      }
+                      className="text-[11px] font-mono font-black text-emerald-200 bg-emerald-500/20 border border-emerald-400/45 px-3 py-1 rounded-lg w-fit flex items-center gap-1.5 shadow-sm"
+                    >
+                      <ShoppingBag className="h-3.5 w-3.5 text-emerald-400 shrink-0" />
+                      <span>
+                        {urgentSearchQuantitySummary.matchedByProduct
+                          ? `Faltam ${urgentSearchQuantitySummary.totalUnits.toLocaleString('pt-BR')} un. de "${urgentSearchTerm.trim()}"`
+                          : `Total nos pedidos: ${urgentSearchQuantitySummary.totalUnits.toLocaleString('pt-BR')} un.`}
+                      </span>
+                    </span>
+                  )}
+                </div>
               )}
             </div>
+
+            {urgentSearchTerm.trim() !== '' && urgentSearchQuantitySummary && urgentSearchQuantitySummary.matchedByProduct && urgentSearchQuantitySummary.breakdown.length > 1 && (
+              <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+                <span className="text-zinc-400 font-bold uppercase tracking-wider">Por modelo/cor:</span>
+                {urgentSearchQuantitySummary.breakdown.map((item) => (
+                  <span
+                    key={item.key}
+                    className="px-2 py-0.5 rounded-md bg-zinc-950/85 border border-emerald-500/25 text-zinc-200 font-mono"
+                  >
+                    {item.label}: <strong className="text-emerald-300">{item.qty.toLocaleString('pt-BR')} un.</strong>
+                  </span>
+                ))}
+              </div>
+            )}
 
             {searchedUrgentArtOrders.length === 0 ? (
               <div className="w-full py-3 px-4 bg-zinc-950/60 border border-dashed border-red-500/25 rounded-xl flex flex-wrap items-center justify-between gap-2 text-xs">
@@ -1503,6 +1603,11 @@ Qualquer ajuste que precisar, estamos por aqui!
                         <span className="text-[10.5px] text-zinc-400 font-sans truncate max-w-[150px]">
                           {sale.produtoNome}
                         </span>
+                        {urgentSearchTerm.trim() !== '' && urgentSearchQuantitySummary?.perSaleMatchedQty[sale.id] ? (
+                          <span className="text-[9.5px] font-mono font-black px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/35 shrink-0">
+                            {urgentSearchQuantitySummary.perSaleMatchedQty[sale.id].toLocaleString('pt-BR')} un.
+                          </span>
+                        ) : null}
                         {sale.designerId && (
                           <span className={`text-[9px] font-black px-1.5 py-0.5 rounded uppercase ${
                             sale.designerId === 'designer1'
