@@ -3,12 +3,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useMemo, useEffect, useRef } from 'react';
-import { ShoppingBag, Users, Calendar, DollarSign, Wallet, FileText, CheckCircle2, RotateCcw, Search, Phone, Pencil, X, Plus, Trash2, MessageSquare, Check, CheckSquare, TrendingUp, TrendingDown, Sparkles, Activity, Package, Eye, EyeOff, AlertTriangle } from 'lucide-react';
+import React, { useState, useMemo, useEffect, useRef, useCallback } from 'react';
+import { ShoppingBag, Users, Calendar, DollarSign, Wallet, FileText, CheckCircle2, RotateCcw, Search, Phone, Pencil, X, Plus, Trash2, MessageSquare, Check, Sparkles, Package, Eye, EyeOff, AlertTriangle, Zap, LayoutGrid, Printer } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
-import { BarChart, Bar, AreaChart, Area, XAxis, YAxis, Tooltip, ResponsiveContainer, CartesianGrid } from 'recharts';
 import { Product, Sale, PaymentMethod, StoreInfo, SaleItem, getProductUnitPrice, getProductUnitCost, calculateSaleItemUnitCost, findMatchingProduct, isAvulsoSale, isAvulsoItem, getSaleAvulsoInfo, getSaleCostInfo, formatCpfCnpj, SaleProfitAdjustment, getSaleAdjustments, getSaleAdjustmentsForDate, hasSaleAdditionOnDate, findAddedItemsSummary, getBrazilDayString } from '../types';
 import { Receipt } from './Receipt';
+import { SalesRevenueDashboard } from './SalesRevenueDashboard';
+import { SalesHistorySection } from './SalesHistorySection';
 import { WhatsAppNotifier } from './WhatsAppNotifier';
 import { playAppSound, getIsAudioMuted, setAudioMuted } from '../lib/audio';
 import { dbSupabase } from '../lib/supabase';
@@ -32,31 +33,6 @@ const paymentMethods: { value: PaymentMethod; label: string; icon: string }[] = 
   { value: 'Cartão de Crédito', label: 'Cartão de Crédito', icon: '💳' },
   { value: 'Cartão de Débito', label: 'Cartão de Débito', icon: '🏦' },
 ];
-
-const CustomTooltip = ({ active, payload }: any) => {
-  if (active && payload && payload.length) {
-    const faturamentoVal = payload[0].payload.value;
-    const lucroVal = payload[0].payload.profit !== undefined ? payload[0].payload.profit : 0;
-    return (
-      <div className="bg-zinc-950 border border-zinc-800 p-2.5 rounded-lg shadow-xl text-xs font-sans space-y-1.5">
-        <p className="text-zinc-400 font-semibold mb-1">Dia {payload[0].payload.date}</p>
-        <div className="flex items-center justify-between gap-4">
-          <span className="text-zinc-500 font-medium">Faturamento:</span>
-          <span className="text-brand-pink font-bold">
-            R$ {faturamentoVal.toFixed(2)}
-          </span>
-        </div>
-        <div className="flex items-center justify-between gap-4">
-          <span className="text-zinc-500 font-medium">Lucro Estimado:</span>
-          <span className="text-emerald-450 font-bold">
-            R$ {lucroVal.toFixed(2)}
-          </span>
-        </div>
-      </div>
-    );
-  }
-  return null;
-};
 
 // Helper to calculate the progressive quantity for items in cart with different colors of the same product
 export function getCartItemEffectiveQty(
@@ -85,13 +61,31 @@ export function getCartItemEffectiveQty(
 
 export function SalesManager({ products, sales, storeInfo, onRecordSale, onUpdateStock, onUpdateSale, onDeleteSale, currentUserEmail = '', isAdmin: passedIsAdmin }: SalesManagerProps) {
   const isAdmin = passedIsAdmin !== undefined ? passedIsAdmin : (currentUserEmail.trim().toLowerCase() === 'oxentefesteje@gmail.com' || currentUserEmail.trim().toLowerCase() === 'abraaoapp@oxente.com');
+  const [defaultCleanOrderMode, setDefaultCleanOrderMode] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('oxente_sales_clean_mode_default') === 'true';
+    } catch {
+      return false;
+    }
+  });
+  const [isCleanOrderMode, setIsCleanOrderMode] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('oxente_sales_clean_mode_default') === 'true';
+    } catch {
+      return false;
+    }
+  });
+  const [lastCleanRegisteredSale, setLastCleanRegisteredSale] = useState<Sale | null>(null);
+  const [showCleanReceiptModal, setShowCleanReceiptModal] = useState(false);
+
   const [selectedProductId, setSelectedProductId] = useState('');
   const [productSearchTerm, setProductSearchTerm] = useState('');
   const [isProductSearchFocused, setIsProductSearchFocused] = useState(false);
   const [selectedColor, setSelectedColor] = useState('');
-  const [billingPeriod, setBillingPeriod] = useState<7 | 15 | 30>(7);
   const [cliente, setCliente] = useState('');
   const [telefoneCliente, setTelefoneCliente] = useState('');
+  const [debouncedCliente, setDebouncedCliente] = useState('');
+  const [debouncedTelefone, setDebouncedTelefone] = useState('');
   const [documentoCliente, setDocumentoCliente] = useState('');
   const [showDocumentoInput, setShowDocumentoInput] = useState(false);
   const [quantidade, setQuantidade] = useState<number | ''>(1);
@@ -99,10 +93,18 @@ export function SalesManager({ products, sales, storeInfo, onRecordSale, onUpdat
   const [valorPagoInput, setValorPagoInput] = useState('');
   const [numeroPedido, setNumeroPedido] = useState('');
   const [pedidoVinculoNumero, setPedidoVinculoNumero] = useState('');
-  const [salesSearchTerm, setSalesSearchTerm] = useState('');
   const [dataRetirada, setDataRetirada] = useState('');
   const [statusProducao, setStatusProducao] = useState<'Agendado' | 'Em Produção' | 'Pronto para Retirada' | 'Entregue'>('Agendado');
   const [registroTipo, setRegistroTipo] = useState<'Venda' | 'Orçamento'>('Venda');
+
+  // Debounce de 300ms na busca de histórico do cliente (evita varrer todas as vendas a cada tecla digitada)
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setDebouncedCliente(cliente);
+      setDebouncedTelefone(telefoneCliente);
+    }, 300);
+    return () => window.clearTimeout(timer);
+  }, [cliente, telefoneCliente]);
   
   // Advanced plugins: Sound effects (synchronized with master mute), Preset Discounts, and Catalog Filters
   const [soundEnabled, setSoundEnabled] = useState(() => !getIsAudioMuted());
@@ -141,10 +143,10 @@ export function SalesManager({ products, sales, storeInfo, onRecordSale, onUpdat
     referralCode: string;
   } | null>(null);
 
-  // Dynamically calculate the active client's available accumulated referral discount percentage from prior indicators
+  // Dynamically calculate the active client's available accumulated referral discount percentage from prior indicators (debounced)
   const clientCashbackBalance = useMemo(() => {
-    const cleanClient = cliente.trim().toLowerCase();
-    const cleanPhone = telefoneCliente.replace(/\D/g, '');
+    const cleanClient = debouncedCliente.trim().toLowerCase();
+    const cleanPhone = debouncedTelefone.replace(/\D/g, '');
     
     if (!cleanClient && !cleanPhone) return 0;
     
@@ -192,7 +194,21 @@ export function SalesManager({ products, sales, storeInfo, onRecordSale, onUpdat
     const availableDiscountPercent = Math.min(15, availableReferrals * 5);
     
     return availableDiscountPercent;
-  }, [cliente, telefoneCliente, sales]);
+  }, [debouncedCliente, debouncedTelefone, sales]);
+
+  // Sugestões de pedidos ativos do mesmo cliente para vínculo (calculado somente quando a seção está aberta e com debounce)
+  const siblingActiveSales = useMemo(() => {
+    if (!showLinkedOrderSection) return [];
+    const trimmed = debouncedCliente.trim();
+    if (trimmed.length < 3) return [];
+    const clientNamePrefix = trimmed.split(' ')[0].toLowerCase();
+    return sales.filter(s =>
+      s.numeroPedido &&
+      s.cliente &&
+      s.cliente.trim().toLowerCase().includes(clientNamePrefix) &&
+      s.statusProducao !== 'Entregue'
+    );
+  }, [showLinkedOrderSection, debouncedCliente, sales]);
 
   const playSound = (type: 'add' | 'remove' | 'success') => {
     if (getIsAudioMuted()) return;
@@ -258,7 +274,7 @@ export function SalesManager({ products, sales, storeInfo, onRecordSale, onUpdat
     }
   });
 
-  const markSaleAsAnnotated = (saleId: string) => {
+  const markSaleAsAnnotated = useCallback((saleId: string) => {
     setAnnotatedSaleIds(prev => {
       if (prev.includes(saleId)) return prev;
       const next = [...prev, saleId];
@@ -269,7 +285,7 @@ export function SalesManager({ products, sales, storeInfo, onRecordSale, onUpdat
       }
       return next;
     });
-  };
+  }, []);
 
   // Reset selected addons when selected product changes
   useEffect(() => {
@@ -296,8 +312,6 @@ export function SalesManager({ products, sales, storeInfo, onRecordSale, onUpdat
   const [deleteCodeError, setDeleteCodeError] = useState(false);
   const [deleteFieldNonce, setDeleteFieldNonce] = useState(1);
   const [isDeleteInputEditable, setIsDeleteInputEditable] = useState(false);
-  const [isSalesSearchEditable, setIsSalesSearchEditable] = useState(false);
-  const salesSearchFieldName = useMemo(() => `ox_flt_${Math.random().toString(36).slice(2, 9)}`, []);
   const deleteCodeInputRef = useRef<HTMLInputElement | null>(null);
   const [isDeletingSaleId, setIsDeletingSaleId] = useState<string | null>(null);
 
@@ -481,46 +495,39 @@ export function SalesManager({ products, sales, storeInfo, onRecordSale, onUpdat
 
   const receiptColRef = React.useRef<HTMLDivElement>(null);
 
-  const handleSelectSaleForReceipt = (sale: Sale) => {
+  const handleSelectSaleForReceipt = useCallback((sale: Sale) => {
     setViewedSale(sale);
     setTimeout(() => {
       receiptColRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
     }, 150);
-  };
+  }, []);
+
+  const handleEditSale = useCallback((sale: Sale) => {
+    setEditingSale(sale);
+  }, []);
+
+  const handleEditViewedSale = useCallback(() => {
+    setViewedSale(curr => {
+      if (curr) setEditingSale(curr);
+      return curr;
+    });
+  }, []);
+
+  const handleRequestDeleteSale = useCallback((sale: Sale) => {
+    setSaleIdToDelete(sale.id);
+    setSaleToDeleteObj(sale);
+    setSaleDeletePassword('');
+    setShowDeleteCode(false);
+    setDeleteCodeError(false);
+    setIsDeleteInputEditable(false);
+    setDeleteFieldNonce((n) => n + 1);
+  }, []);
 
   const [formError, setFormError] = useState('');
   const [successMsg, setSuccessMsg] = useState('');
 
   // States for WhatsApp notifying
   const [whatsAppSale, setWhatsAppSale] = useState<Sale | null>(null);
-
-  // States for Date filtering
-  const [dateFilter, setDateFilter] = useState<'all' | 'today' | 'yesterday' | '7days' | 'this_month' | 'custom'>('all');
-  const [startDateStr, setStartDateStr] = useState('');
-  const [endDateStr, setEndDateStr] = useState('');
-  const [showOldDeliveredSales, setShowOldDeliveredSales] = useState(false);
-  const [filterOnlyAvulso, setFilterOnlyAvulso] = useState(false);
-
-  // State for green closed orders metric start date (custom selector)
-  const [metricStartDate, setMetricStartDate] = useState<string>(() => {
-    const local = new Date();
-    const year = local.getFullYear();
-    const month = String(local.getMonth() + 1).padStart(2, '0');
-    const day = String(local.getDate()).padStart(2, '0');
-    return `${year}-${month}-${day}`;
-  });
-
-  // Count total avulso sales in the whole dataset
-  const avulsoSalesCount = useMemo(() => {
-    return sales.filter(s => s.status !== 'Orçamento' && isAvulsoSale(s, products)).length;
-  }, [sales, products]);
-
-  // 10 sales at a time with scrollable dynamic loading
-  const [visibleSalesCount, setVisibleSalesCount] = useState(10);
-
-  useEffect(() => {
-    setVisibleSalesCount(10);
-  }, [salesSearchTerm, dateFilter, startDateStr, endDateStr, filterOnlyAvulso]);
 
   // Normaliza strings para busca insensível a maiúsculas e acentos
   const normalizeSearchText = (str?: string) =>
@@ -529,204 +536,6 @@ export function SalesManager({ products, sales, storeInfo, onRecordSale, onUpdat
       .replace(/[\u0300-\u036f]/g, '')
       .toLowerCase()
       .trim();
-
-  // Get filtered sales history by client, product name, or receipt order number, and period
-  const filteredSales = useMemo(() => {
-    const now = new Date();
-    const getBrazilDateString = (date: Date) =>
-      date.toLocaleDateString('pt-BR', {
-        timeZone: 'America/Sao_Paulo',
-        year: 'numeric',
-        month: '2-digit',
-        day: '2-digit'
-      });
-
-    const todayBrStr = dateFilter === 'today' ? getBrazilDateString(now) : '';
-    const yesterdayBrStr = dateFilter === 'yesterday'
-      ? (() => {
-          const y = new Date(now);
-          y.setDate(y.getDate() - 1);
-          return getBrazilDateString(y);
-        })()
-      : '';
-    const customStartMs = dateFilter === 'custom' && startDateStr ? new Date(startDateStr + 'T00:00:00').getTime() : null;
-    const customEndMs = dateFilter === 'custom' && endDateStr ? new Date(endDateStr + 'T23:59:59').getTime() : null;
-    const nowMs = now.getTime();
-
-    const checkMatchesFilter = (targetD: Date) => {
-      if (dateFilter === 'all') return true;
-      if (dateFilter === 'today') {
-        return getBrazilDateString(targetD) === todayBrStr;
-      }
-      if (dateFilter === 'yesterday') {
-        return getBrazilDateString(targetD) === yesterdayBrStr;
-      }
-      if (dateFilter === '7days') {
-        const diffDays = Math.abs(nowMs - targetD.getTime()) / (1000 * 60 * 60 * 24);
-        return diffDays <= 7;
-      }
-      if (dateFilter === 'this_month') {
-        const diffDays = (nowMs - targetD.getTime()) / (1000 * 60 * 60 * 24);
-        return diffDays <= 30 && diffDays >= -0.5;
-      }
-      if (dateFilter === 'custom') {
-        const t = targetD.getTime();
-        if (customStartMs !== null && t < customStartMs) return false;
-        if (customEndMs !== null && t > customEndMs) return false;
-        return true;
-      }
-      return true;
-    };
-
-    const rawTerm = salesSearchTerm.trim();
-    const normalizedTerm = rawTerm ? normalizeSearchText(rawTerm) : '';
-    const termWords = normalizedTerm ? normalizedTerm.split(/\s+/).filter(Boolean) : [];
-    const cleanDigits = rawTerm ? rawTerm.replace(/\D/g, '') : '';
-
-    return sales.filter((sale) => {
-      if (sale.status === 'Orçamento') return false;
-
-      // Filter only Avulso orders if active
-      if (filterOnlyAvulso && !isAvulsoSale(sale, products)) {
-        return false;
-      }
-
-      // 1. Period Date filtering (inclui vendas originadas no período OU vendas com acréscimos/produtos adicionados no período)
-      if (dateFilter !== 'all') {
-        try {
-          const saleDate = new Date(sale.data);
-          const baseMatches = checkMatchesFilter(saleDate);
-          let hasMatchingAdj = false;
-          if (!baseMatches) {
-            const adjustments = getSaleAdjustments(sale);
-            hasMatchingAdj = adjustments.some(adj => {
-              try {
-                return checkMatchesFilter(new Date(adj.data));
-              } catch {
-                return false;
-              }
-            });
-          }
-          if (!baseMatches && !hasMatchingAdj) return false;
-        } catch (e) {
-          console.error(e);
-        }
-      }
-
-      // 2. Text Search filtering
-      if (!rawTerm) {
-        return true;
-      }
-
-      const clientNorm = normalizeSearchText(sale.cliente);
-      const matchName = clientNorm.includes(normalizedTerm) ||
-        (termWords.length > 1 && termWords.every(w => clientNorm.includes(w)));
-
-      const matchProduct = normalizeSearchText(sale.produtoNome).includes(normalizedTerm);
-
-      const orderNorm = normalizeSearchText(sale.numeroPedido);
-      const cleanOrder = sale.numeroPedido ? sale.numeroPedido.replace(/\D/g, '') : '';
-      const matchOrderNum = Boolean(
-        (sale.numeroPedido && orderNorm.includes(normalizedTerm)) ||
-        (cleanDigits.length > 0 && (cleanOrder === cleanDigits || cleanOrder.includes(cleanDigits))) ||
-        (sale.id && sale.id.toLowerCase().includes(normalizedTerm))
-      );
-
-      const cleanPhone = sale.telefoneCliente ? sale.telefoneCliente.replace(/\D/g, '') : '';
-      const matchPhone = Boolean(cleanDigits.length >= 3 && cleanPhone.includes(cleanDigits));
-
-      const matchItens = sale.itens ? sale.itens.some(item => normalizeSearchText(item.produtoNome).includes(normalizedTerm)) : false;
-
-      return matchName || matchProduct || matchOrderNum || matchPhone || matchItens;
-    });
-  }, [sales, products, filterOnlyAvulso, dateFilter, startDateStr, endDateStr, salesSearchTerm]);
-
-  // Se houver pesquisa ativa e filtro de período restritivo, calcula correspondências fora do período
-  const otherDatesMatchesCount = useMemo(() => {
-    const rawTerm = salesSearchTerm.trim();
-    if (!rawTerm || dateFilter === 'all') return 0;
-
-    const normalizedTerm = normalizeSearchText(rawTerm);
-    const termWords = normalizedTerm.split(/\s+/).filter(Boolean);
-    const cleanDigits = rawTerm.replace(/\D/g, '');
-
-    const matchesOutside = sales.filter((sale) => {
-      if (sale.status === 'Orçamento') return false;
-      if (filterOnlyAvulso && !isAvulsoSale(sale, products)) return false;
-
-      // Verifica se a venda está dentro do período atual
-      try {
-        const saleDate = new Date(sale.data);
-        const now = new Date();
-        const getBrazilDateString = (date: Date) => date.toLocaleDateString('pt-BR', { timeZone: 'America/Sao_Paulo', year: 'numeric', month: '2-digit', day: '2-digit' });
-        
-        let isInPeriod = true;
-        if (dateFilter === 'today') {
-          isInPeriod = getBrazilDateString(saleDate) === getBrazilDateString(now);
-        } else if (dateFilter === 'yesterday') {
-          const yesterday = new Date();
-          yesterday.setDate(yesterday.getDate() - 1);
-          isInPeriod = getBrazilDateString(saleDate) === getBrazilDateString(yesterday);
-        } else if (dateFilter === '7days') {
-          const diffDays = Math.abs(now.getTime() - saleDate.getTime()) / (1000 * 60 * 60 * 24);
-          isInPeriod = diffDays <= 7;
-        } else if (dateFilter === 'this_month') {
-          const diffDays = (now.getTime() - saleDate.getTime()) / (1000 * 60 * 60 * 24);
-          isInPeriod = diffDays <= 30 && diffDays >= -0.5;
-        } else if (dateFilter === 'custom') {
-          if (startDateStr && saleDate < new Date(startDateStr + 'T00:00:00')) isInPeriod = false;
-          if (endDateStr && saleDate > new Date(endDateStr + 'T23:59:59')) isInPeriod = false;
-        }
-
-        if (isInPeriod) return false;
-      } catch {
-        return false;
-      }
-
-      // Verifica se confere com o termo buscado
-      const clientNorm = normalizeSearchText(sale.cliente);
-      const matchName = clientNorm.includes(normalizedTerm) || (termWords.length > 1 && termWords.every(w => clientNorm.includes(w)));
-      const matchProduct = normalizeSearchText(sale.produtoNome).includes(normalizedTerm);
-      const orderNorm = normalizeSearchText(sale.numeroPedido);
-      const cleanOrder = sale.numeroPedido ? sale.numeroPedido.replace(/\D/g, '') : '';
-      const matchOrderNum = Boolean(
-        (sale.numeroPedido && orderNorm.includes(normalizedTerm)) ||
-        (cleanDigits.length > 0 && (cleanOrder === cleanDigits || cleanOrder.includes(cleanDigits))) ||
-        (sale.id && sale.id.toLowerCase().includes(normalizedTerm))
-      );
-      const cleanPhone = sale.telefoneCliente ? sale.telefoneCliente.replace(/\D/g, '') : '';
-      const matchPhone = Boolean(cleanDigits.length >= 3 && cleanPhone.includes(cleanDigits));
-      const matchItens = sale.itens ? sale.itens.some(item => normalizeSearchText(item.produtoNome).includes(normalizedTerm)) : false;
-
-      return matchName || matchProduct || matchOrderNum || matchPhone || matchItens;
-    });
-
-    return matchesOutside.length;
-  }, [sales, salesSearchTerm, dateFilter, startDateStr, endDateStr, filterOnlyAvulso, products]);
-
-  // Filter out delivered sales that are older than 15 days from the list, unless there is an active search term, an active date filter other than 'all', or showOldDeliveredSales is checked
-  const displayedSales = useMemo(() => {
-    const term = salesSearchTerm.toLowerCase().trim();
-    const nowMs = Date.now();
-    return filteredSales.filter(sale => {
-      if (!term && dateFilter === 'all' && !showOldDeliveredSales) {
-        if (sale.statusProducao === 'Entregue') {
-          try {
-            const diffDays = Math.abs(nowMs - new Date(sale.data).getTime()) / (1000 * 60 * 60 * 24);
-            if (diffDays > 15) return false;
-          } catch {
-            // fail safe
-          }
-        }
-      }
-      return true;
-    });
-  }, [filteredSales, salesSearchTerm, dateFilter, showOldDeliveredSales]);
-
-  // Ordena a lista de vendas exibidas uma única vez via useMemo (em vez de reordenar a cada digitação)
-  const sortedDisplayedSales = useMemo(() => {
-    return [...displayedSales].sort((a, b) => new Date(b.data).getTime() - new Date(a.data).getTime());
-  }, [displayedSales]);
 
   // Filter and Sort products that are available in stock (simplified to alphabetical order)
   const availableProducts = useMemo(() => {
@@ -933,99 +742,6 @@ export function SalesManager({ products, sales, storeInfo, onRecordSale, onUpdat
     
     return Number(Math.max(0, finalPrice).toFixed(2));
   }, [totalVendaSemDesconto, descontoPercent, isReferralApplied, appliedCouponPercentage, appliedCashbackDiscount]);
-
-  // Calcule o faturamento diário para o período selecionado de dias
-  const getDailyRevenueData = (days: number) => {
-    const dataMap: { [dateStr: string]: { value: number; profit: number } } = {};
-    
-    // Inicializar os últimos dias com 0 (em ordem cronológica)
-    for (let i = days - 1; i >= 0; i--) {
-      const d = new Date();
-      d.setDate(d.getDate() - i);
-      const dateStr = d.toLocaleDateString('pt-BR', { timeZone: 'America/Sao_Paulo', day: '2-digit', month: '2-digit' });
-      dataMap[dateStr] = { value: 0, profit: 0 };
-    }
-    
-    // Preencher as vendas reais
-    sales.forEach(sale => {
-      if (sale.status === 'Orçamento') return;
-      try {
-        const costInfo = getSaleCostInfo(sale, products);
-        const saleCost = costInfo.totalCusto;
-        const totalSaleProfit = Math.max(0, sale.total - saleCost);
-
-        const adjustments = getSaleAdjustments(sale);
-        const sumAdjValor = adjustments.reduce((sum, a) => sum + (a.valorAdicional || 0), 0);
-        const sumAdjProfit = adjustments.reduce((sum, a) => sum + (a.lucroAdicional || 0), 0);
-
-        // O valor base da venda (sem acréscimos posteriores) pertence à data original da venda
-        const baseSaleValue = Math.max(0, sale.total - sumAdjValor);
-        const baseSaleProfit = Math.max(0, totalSaleProfit - sumAdjProfit);
-
-        const saleDate = new Date(sale.data);
-        if (!isNaN(saleDate.getTime())) {
-          const dateStr = saleDate.toLocaleDateString('pt-BR', { timeZone: 'America/Sao_Paulo', day: '2-digit', month: '2-digit' });
-          if (dataMap[dateStr] !== undefined) {
-             dataMap[dateStr].value += baseSaleValue;
-             dataMap[dateStr].profit += baseSaleProfit;
-          }
-        }
-
-        // Os acréscimos realizados entram no lucro e faturamento exatamente no dia em que foram adicionados!
-        adjustments.forEach(adj => {
-          try {
-            const adjDate = new Date(adj.data);
-            if (!isNaN(adjDate.getTime())) {
-              const adjDateStr = adjDate.toLocaleDateString('pt-BR', { timeZone: 'America/Sao_Paulo', day: '2-digit', month: '2-digit' });
-              if (dataMap[adjDateStr] !== undefined) {
-                dataMap[adjDateStr].value += (adj.valorAdicional || 0);
-                dataMap[adjDateStr].profit += (adj.lucroAdicional || 0);
-              }
-            }
-          } catch (e) {}
-        });
-      } catch (err) {
-        console.error(err);
-      }
-    });
-    
-    // Mapear para o formato do Recharts
-    return Object.keys(dataMap).map(date => ({
-      date,
-      value: Number(dataMap[date].value.toFixed(2)),
-      profit: Number(dataMap[date].profit.toFixed(2))
-    }));
-  };
-
-  const chartData = useMemo(() => getDailyRevenueData(billingPeriod), [sales, billingPeriod, products]);
-
-  // Premium widgets metrics
-  const todayRevenue = useMemo(() => {
-    const todayStr = new Date().toLocaleDateString('pt-BR', { timeZone: 'America/Sao_Paulo', day: '2-digit', month: '2-digit' });
-    const match = chartData.find(d => d.date === todayStr);
-    return match ? match.value : 0;
-  }, [chartData]);
-
-  const todayProfit = useMemo(() => {
-    const todayStr = new Date().toLocaleDateString('pt-BR', { timeZone: 'America/Sao_Paulo', day: '2-digit', month: '2-digit' });
-    const match = chartData.find(d => d.date === todayStr);
-    return match ? match.profit : 0;
-  }, [chartData]);
-
-  const averageDailyRevenue = useMemo(() => {
-    if (chartData.length === 0) return 0;
-    const total = chartData.reduce((acc, curr) => acc + curr.value, 0);
-    return Number((total / chartData.length).toFixed(2));
-  }, [chartData]);
-
-  const peakRevenueDay = useMemo(() => {
-    if (chartData.length === 0) return { date: '-', value: 0 };
-    return chartData.reduce((max, curr) => (curr.value > max.value ? curr : max), { date: '-', value: 0 });
-  }, [chartData]);
-
-  const activeOrdersCount = useMemo(() => {
-    return sales.filter(s => s.status !== 'Orçamento' && s.statusProducao !== 'Entregue').length;
-  }, [sales]);
 
   const handleAddToCart = () => {
     if (!selectedProductId) {
@@ -1467,10 +1183,16 @@ export function SalesManager({ products, sales, storeInfo, onRecordSale, onUpdat
 
     // Define newly registered sale as the viewed receipt
     setViewedSale(newSale);
-    setTimeout(() => {
-      receiptColRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-    }, 150);
-    setSuccessMsg(registroTipo === 'Orçamento' ? 'Orçamento gerado com sucesso! Verifique a folha de recibo ao lado.' : 'Estoque atualizado e venda processada com sucesso!');
+    if (isCleanOrderMode) {
+      setLastCleanRegisteredSale(newSale);
+      setShowCleanReceiptModal(false);
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    } else {
+      setTimeout(() => {
+        receiptColRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }, 150);
+    }
+    setSuccessMsg(registroTipo === 'Orçamento' ? 'Orçamento gerado com sucesso! Verifique a folha de recibo.' : 'Estoque atualizado e venda processada com sucesso!');
 
     // Reset fields (keeping client empty)
     setSelectedProductId('');
@@ -1755,7 +1477,7 @@ export function SalesManager({ products, sales, storeInfo, onRecordSale, onUpdat
     }
   };
 
-  const handleSendPedidoAnotado = (sale: Sale) => {
+  const handleSendPedidoAnotado = useCallback((sale: Sale) => {
     const cleanPhone = (sale.telefoneCliente || '').replace(/\D/g, '');
     let finalPhone = cleanPhone;
     if (cleanPhone.length > 0) {
@@ -1827,452 +1549,184 @@ Muito obrigado pela preferência! Oxente Festeje 🎈
         });
       }
     }
-  };
+  }, [markSaleAsAnnotated, onUpdateSale]);
 
-  // Helper de checagem de data do filtro
-  const isDateWithinFilter = (targetD: Date) => {
+  const toggleDefaultCleanOrderMode = (checked: boolean) => {
+    setDefaultCleanOrderMode(checked);
     try {
-      const now = new Date();
-      const getBrazilDateString = (d: Date) => d.toLocaleDateString('pt-BR', {
-        timeZone: 'America/Sao_Paulo',
-        year: 'numeric',
-        month: '2-digit',
-        day: '2-digit'
-      });
-
-      if (dateFilter === 'all') return true;
-      if (dateFilter === 'today') {
-        return getBrazilDateString(targetD) === getBrazilDateString(now);
-      } else if (dateFilter === 'yesterday') {
-        const yesterday = new Date();
-        yesterday.setDate(yesterday.getDate() - 1);
-        return getBrazilDateString(targetD) === getBrazilDateString(yesterday);
-      } else if (dateFilter === '7days') {
-        const diffTime = Math.abs(now.getTime() - targetD.getTime());
-        const diffDays = diffTime / (1000 * 60 * 60 * 24);
-        return diffDays <= 7;
-      } else if (dateFilter === 'this_month') {
-        const diffTime = now.getTime() - targetD.getTime();
-        const diffDays = diffTime / (1000 * 60 * 60 * 24);
-        return diffDays <= 30 && diffDays >= -0.5;
-      } else if (dateFilter === 'custom') {
-        if (startDateStr) {
-          const start = new Date(startDateStr + 'T00:00:00');
-          if (targetD < start) return false;
-        }
-        if (endDateStr) {
-          const end = new Date(endDateStr + 'T23:59:59');
-          if (targetD > end) return false;
-        }
-        return true;
-      }
-      return true;
-    } catch {
-      return false;
+      localStorage.setItem('oxente_sales_clean_mode_default', checked ? 'true' : 'false');
+    } catch {}
+    if (checked) {
+      setIsCleanOrderMode(true);
     }
   };
-
-  // Get sales filtered ONLY by period/date (no search term and no 15-day-old limit)
-  const metricsSales = useMemo(() => {
-    return sales.filter((sale) => {
-      if (sale.status === 'Orçamento') return false;
-      try {
-        const saleDate = new Date(sale.data);
-        const baseMatches = isDateWithinFilter(saleDate);
-        const adjustments = getSaleAdjustments(sale);
-        const hasMatchingAdj = adjustments.some(adj => {
-          try {
-            return isDateWithinFilter(new Date(adj.data));
-          } catch {
-            return false;
-          }
-        });
-        return baseMatches || hasMatchingAdj;
-      } catch (e) {
-        return true;
-      }
-    });
-  }, [sales, dateFilter, startDateStr, endDateStr]);
-
-  const getTotalsAndProfit = useMemo(() => {
-    let totalRevenue = 0;
-    let totalEstimatedCost = 0;
-    let totalNetProfit = 0;
-    let salesCount = 0;
-
-    metricsSales.forEach(sale => {
-      if (sale.status === 'Orçamento') return;
-
-      const costInfo = getSaleCostInfo(sale, products);
-      const totalSaleProfit = Math.max(0, sale.total - costInfo.totalCusto);
-      const adjustments = getSaleAdjustments(sale);
-      const sumAdjValor = adjustments.reduce((sum, a) => sum + (a.valorAdicional || 0), 0);
-      const sumAdjProfit = adjustments.reduce((sum, a) => sum + (a.lucroAdicional || 0), 0);
-      const sumAdjCusto = adjustments.reduce((sum, a) => sum + (a.custoAdicional || 0), 0);
-
-      const baseSaleValue = Math.max(0, sale.total - sumAdjValor);
-      const baseSaleProfit = Math.max(0, totalSaleProfit - sumAdjProfit);
-      const baseSaleCost = Math.max(0, costInfo.totalCusto - sumAdjCusto);
-
-      const saleDate = new Date(sale.data);
-      const baseMatches = isDateWithinFilter(saleDate);
-
-      let saleContributedRevenue = 0;
-      let saleContributedCost = 0;
-      let saleContributedProfit = 0;
-
-      if (baseMatches) {
-        saleContributedRevenue += baseSaleValue;
-        saleContributedCost += baseSaleCost;
-        saleContributedProfit += baseSaleProfit;
-      }
-
-      adjustments.forEach(adj => {
-        try {
-          const adjDate = new Date(adj.data);
-          if (isDateWithinFilter(adjDate)) {
-            saleContributedRevenue += (adj.valorAdicional || 0);
-            saleContributedCost += (adj.custoAdicional || 0);
-            saleContributedProfit += (adj.lucroAdicional || 0);
-          }
-        } catch {}
-      });
-
-      if (saleContributedRevenue !== 0 || saleContributedProfit !== 0 || baseMatches) {
-        totalRevenue += saleContributedRevenue;
-        totalEstimatedCost += saleContributedCost;
-        totalNetProfit += saleContributedProfit;
-        salesCount += 1;
-      }
-    });
-
-    const marginPercent = totalRevenue > 0 ? (totalNetProfit / totalRevenue) * 100 : 0;
-
-    return {
-      revenue: Number(totalRevenue.toFixed(2)),
-      cost: Number(totalEstimatedCost.toFixed(2)),
-      profit: Number(totalNetProfit.toFixed(2)),
-      margin: Number(marginPercent.toFixed(1)),
-      salesCount: salesCount
-    };
-  }, [metricsSales, products, dateFilter, startDateStr, endDateStr]);
-
-  const closedOrdersCount = useMemo(() => {
-    if (!metricStartDate) return 0;
-    const start = new Date(metricStartDate + 'T00:00:00');
-    return sales.filter(sale => {
-      if (sale.status === 'Orçamento') return false;
-      const saleDate = new Date(sale.data);
-      return saleDate >= start;
-    }).length;
-  }, [sales, metricStartDate]);
-
-  const monthlyRevenue = useMemo(() => {
-    const now = new Date();
-    return sales
-      .filter(sale => {
-        if (sale.status === 'Orçamento') return false;
-        try {
-          const saleDate = new Date(sale.data);
-          return saleDate.getMonth() === now.getMonth() && saleDate.getFullYear() === now.getFullYear();
-        } catch {
-          return false;
-        }
-      })
-      .reduce((sum, sale) => sum + sale.total, 0);
-  }, [sales]);
-
-  const waitingPickupCount = useMemo(() => {
-    return sales.filter(sale => sale.statusProducao === 'Pronto para Retirada' && sale.status !== 'Orçamento').length;
-  }, [sales]);
-
-  const criticalStockCount = useMemo(() => {
-    return products.filter(product => {
-      if (!product) return false;
-      if (product.adicional || product.estoqueInfinito) return false;
-      const qty = product.estoque ?? 0;
-      return qty < 10;
-    }).length;
-  }, [products]);
 
   const isBudget = editingSale !== null && editingSale.status === 'Orçamento' && !editConvertToOrder;
 
   return (
-    <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
-      
-      {/* CHART SECTION: Daily Revenue Chart in beautiful Premium Model */}
-      {isAdmin && (
-        <div className="lg:col-span-12 no-print bg-zinc-900 border border-zinc-800/80 rounded-2xl p-6 shadow-xl relative overflow-hidden">
-          {/* Subtle glowing shadow behind */}
-          <div className="absolute top-0 right-0 w-80 h-80 bg-brand-pink/5 rounded-full filter blur-[80px] pointer-events-none" />
-          
-          {/* Bento Grid de Indicadores Rápidos (KPIs) com Glassmorphism */}
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-4 mb-6 relative z-10">
-            {/* Card 1: Faturamento do Mês */}
-            <div className="relative overflow-hidden bg-zinc-950/40 backdrop-blur-md border border-zinc-800/60 rounded-2xl p-4.5 shadow-lg group hover:border-brand-pink/30 transition-all duration-300">
-              <div className="absolute top-0 right-0 w-24 h-24 bg-brand-pink/5 rounded-full filter blur-xl pointer-events-none group-hover:bg-brand-pink/10 transition-colors" />
-              <div className="flex items-center justify-between mb-2">
-                <span className="text-[10px] text-zinc-400 uppercase font-bold tracking-wider block font-mono">Faturamento do Mês</span>
-                <span className="text-sm p-1.5 bg-brand-pink/10 rounded-xl text-brand-pink">💰</span>
-              </div>
-              <div className="flex items-baseline gap-1.5">
-                <span className="text-xl font-black text-white font-sans tracking-tight">
-                  R$ {monthlyRevenue.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
-                </span>
-              </div>
-              <span className="text-[9px] text-zinc-500 font-bold block mt-1.5">vendas aprovadas no mês corrente</span>
-            </div>
+    <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
 
-            {/* Card 2: Aguardando Retirada */}
-            <div className="relative overflow-hidden bg-zinc-950/40 backdrop-blur-md border border-zinc-800/60 rounded-2xl p-4.5 shadow-lg group hover:border-amber-500/30 transition-all duration-300">
-              <div className="absolute top-0 right-0 w-24 h-24 bg-amber-500/5 rounded-full filter blur-xl pointer-events-none group-hover:bg-amber-500/10 transition-colors" />
-              <div className="flex items-center justify-between mb-2">
-                <span className="text-[10px] text-zinc-400 uppercase font-bold tracking-wider block font-mono">Aguardando Retirada</span>
-                <span className="text-sm p-1.5 bg-amber-500/10 rounded-xl text-amber-500">📦</span>
-              </div>
-              <div className="flex items-baseline gap-1.5">
-                <span className="text-xl font-black text-amber-400 font-sans tracking-tight">
-                  {waitingPickupCount} {waitingPickupCount === 1 ? 'Pacote' : 'Pacotes'}
-                </span>
-              </div>
-              <span className="text-[9px] text-zinc-500 font-bold block mt-1.5">prontos aguardando cliente retirar</span>
-            </div>
+      {/* BARRA DE MODO DE VELOCIDADE: Tela Completa vs Novo Pedido (Tela Limpa Ultra Leve) */}
+      <div className="lg:col-span-12 no-print bg-zinc-900/95 border border-zinc-800/90 rounded-2xl p-3 sm:px-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-sm">
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => {
+              setIsCleanOrderMode(false);
+              setShowCleanReceiptModal(false);
+              playSound('add');
+            }}
+            className={`px-3.5 py-2 rounded-xl text-xs font-bold transition-all cursor-pointer flex items-center gap-2 border ${
+              !isCleanOrderMode
+                ? 'bg-zinc-800 text-white border-zinc-600 shadow-sm'
+                : 'bg-zinc-950/70 text-zinc-400 border-zinc-800 hover:text-zinc-200 hover:border-zinc-700'
+            }`}
+          >
+            <LayoutGrid className="h-3.5 w-3.5 text-brand-pink" />
+            <span>Painel Completo</span>
+          </button>
 
-            {/* Card 3: Estoques Críticos */}
-            <div className="relative overflow-hidden bg-zinc-950/40 backdrop-blur-md border border-zinc-800/60 rounded-2xl p-4.5 shadow-lg group hover:border-red-500/30 transition-all duration-300">
-              <div className="absolute top-0 right-0 w-24 h-24 bg-red-500/5 rounded-full filter blur-xl pointer-events-none group-hover:bg-red-500/10 transition-colors" />
-              <div className="flex items-center justify-between mb-2">
-                <span className="text-[10px] text-zinc-400 uppercase font-bold tracking-wider block font-mono">Estoques Críticos</span>
-                <span className="text-sm p-1.5 bg-red-500/10 rounded-xl text-red-500">🚨</span>
-              </div>
-              <div className="flex items-baseline gap-1.5">
-                <span className="text-xl font-black text-red-400 font-sans tracking-tight">
-                  {criticalStockCount} {criticalStockCount === 1 ? 'Produto' : 'Produtos'}
-                </span>
-              </div>
-              <span className="text-[9px] text-zinc-500 font-bold block mt-1.5">estoque menor que 10 ou negativo</span>
-            </div>
-          </div>
+          <button
+            type="button"
+            onClick={() => {
+              setIsCleanOrderMode(true);
+              playSound('add');
+            }}
+            className={`px-3.5 py-2 rounded-xl text-xs font-extrabold transition-all cursor-pointer flex items-center gap-2 border ${
+              isCleanOrderMode
+                ? 'bg-emerald-500 text-black border-emerald-400 shadow-md shadow-emerald-500/20'
+                : 'bg-emerald-950/35 text-emerald-300 border-emerald-500/35 hover:bg-emerald-900/45 hover:border-emerald-400/60'
+            }`}
+            title="Abre apenas o cadastro de pedido sem gráfico nem histórico carregados para máxima velocidade"
+          >
+            <Zap className={`h-3.5 w-3.5 ${isCleanOrderMode ? 'text-black fill-black' : 'text-emerald-400'}`} />
+            <span>Novo Pedido (Tela Limpa)</span>
+            <span
+              className={`text-[9px] uppercase tracking-wider px-1.5 py-0.5 rounded font-black ${
+                isCleanOrderMode ? 'bg-black/20 text-black' : 'bg-emerald-500/20 text-emerald-300'
+              }`}
+            >
+              Ultra Leve
+            </span>
+          </button>
+        </div>
 
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 mb-6 relative z-10">
-            <div className="flex items-center gap-3">
-              <div className="p-2.5 bg-brand-pink/10 border border-brand-pink/20 rounded-xl text-brand-pink shadow-inner shadow-brand-pink/5">
-                <Activity className="h-5.5 w-5.5 animate-pulse" />
+        <label className="flex items-center gap-2 text-[11px] text-zinc-400 hover:text-zinc-200 cursor-pointer select-none">
+          <input
+            type="checkbox"
+            checked={defaultCleanOrderMode}
+            onChange={(e) => toggleDefaultCleanOrderMode(e.target.checked)}
+            className="rounded border-zinc-700 bg-black text-emerald-500 focus:ring-emerald-500/40 h-3.5 w-3.5 cursor-pointer accent-emerald-500"
+          />
+          <span className="font-semibold">Abrir sempre na Tela Limpa</span>
+        </label>
+      </div>
+
+      {/* CARTÃO DE AÇÃO RÁPIDA APÓS REGISTRAR NA TELA LIMPA */}
+      {isCleanOrderMode && lastCleanRegisteredSale && (
+        <div className="lg:col-span-12 max-w-3xl w-full mx-auto no-print bg-emerald-950/35 border border-emerald-500/40 rounded-2xl p-4 sm:p-5 shadow-lg space-y-3 animate-fade-in">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <div className="flex items-center gap-2.5">
+              <div className="p-2 bg-emerald-500/20 border border-emerald-500/35 rounded-xl text-emerald-400 shrink-0">
+                <CheckCircle2 className="h-5 w-5" />
               </div>
               <div>
-                <div className="flex items-center gap-2">
-                  <h2 className="font-display font-black text-lg text-zinc-100 tracking-tight">Desempenho de Faturamento</h2>
-                  <span className="text-[9px] font-bold bg-brand-pink/10 border border-brand-pink/20 text-brand-pink px-2 py-0.5 rounded-full select-none uppercase tracking-wider flex items-center gap-1">
-                    <Sparkles className="h-2.5 w-2.5" /> Premium Model
-                  </span>
-                </div>
-                <p className="text-xs text-zinc-400 mt-0.5">Visão analítica de faturamento diário</p>
+                <p className="text-xs font-black text-emerald-300 uppercase tracking-wider">
+                  {lastCleanRegisteredSale.status === 'Orçamento'
+                    ? 'Orçamento Registrado!'
+                    : `Pedido #${lastCleanRegisteredSale.numeroPedido || lastCleanRegisteredSale.id.substring(0, 5)} Registrado!`}
+                </p>
+                <p className="text-sm font-bold text-zinc-100">
+                  {lastCleanRegisteredSale.cliente} • R$ {lastCleanRegisteredSale.total.toFixed(2)}
+                  {lastCleanRegisteredSale.valorFaltante && lastCleanRegisteredSale.valorFaltante > 0
+                    ? ` (Falta R$ ${lastCleanRegisteredSale.valorFaltante.toFixed(2)})`
+                    : lastCleanRegisteredSale.status !== 'Orçamento'
+                    ? ' (Pago)'
+                    : ''}
+                </p>
               </div>
             </div>
-
-            {/* Interactive Period Switcher */}
-            <div className="flex bg-zinc-950 p-1 border border-zinc-850 rounded-xl self-start sm:self-auto shadow-inner select-none relative">
-              {[7, 15, 30].map((period) => (
-                <button
-                  key={period}
-                  type="button"
-                  onClick={() => {
-                    setBillingPeriod(period as any);
-                    playSound('success');
-                  }}
-                  className={`py-1 px-3.5 rounded-lg text-xs font-bold transition-all cursor-pointer flex items-center gap-1 relative z-10 ${
-                    billingPeriod === period
-                      ? 'text-black font-black'
-                      : 'text-zinc-400 hover:text-zinc-200'
-                  }`}
-                >
-                  {billingPeriod === period && (
-                    <motion.div
-                      layoutId="billingPeriodIndicator"
-                      className="absolute inset-0 bg-brand-pink rounded-lg -z-10 shadow-lg shadow-brand-pink/15"
-                      transition={{ type: "spring", stiffness: 380, damping: 30 }}
-                    />
-                  )}
-                  {period} Dias
-                </button>
-              ))}
-            </div>
+            <button
+              type="button"
+              onClick={() => setLastCleanRegisteredSale(null)}
+              className="self-end sm:self-center text-zinc-400 hover:text-white p-1 cursor-pointer"
+              title="Fechar aviso e continuar lançando"
+            >
+              <X className="h-4 w-4" />
+            </button>
           </div>
 
-          <div className="grid grid-cols-1 md:grid-cols-12 gap-8 items-end relative z-10">
-            {/* Chart Area */}
-            <div className="md:col-span-8 bg-black/40 border border-zinc-850/50 p-4 rounded-xl min-w-0">
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 mb-4 px-2">
-                <div className="flex items-center gap-3">
-                  <span className="text-[10.5px] text-zinc-500 font-bold uppercase tracking-wider flex items-center gap-1.5 font-mono">
-                    <TrendingUp className="h-3.5 w-3.5 text-brand-pink" /> Fluxo Diário
-                  </span>
-                  <div className="flex items-center gap-2 text-[10px]">
-                    <span className="inline-block w-2 h-2 rounded-full bg-brand-pink"></span>
-                    <span className="text-zinc-450 font-semibold">Faturamento</span>
-                    <span className="inline-block w-2 h-2 rounded-full bg-emerald-450 ml-1"></span>
-                    <span className="text-zinc-450 font-semibold">Lucro</span>
-                  </div>
-                </div>
-                <div className="flex flex-col items-end text-xs text-zinc-400 font-bold font-mono">
-                  <span>
-                    Faturamento total: <span className="text-brand-pink font-extrabold text-xs font-sans">R$ {chartData.reduce((acc, curr) => acc + curr.value, 0).toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</span>
-                  </span>
-                  <span>
-                    Lucro total: <span className="text-emerald-450 font-extrabold text-xs font-sans">R$ {chartData.reduce((acc, curr) => acc + (curr.profit || 0), 0).toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</span>
-                  </span>
-                </div>
-              </div>
-              <div className="relative h-56 w-full min-w-0">
-                <ResponsiveContainer width="100%" height={224} minWidth={0}>
-                  <AreaChart data={chartData} margin={{ top: 10, right: 10, left: -20, bottom: 5 }}>
-                    <defs>
-                      <linearGradient id="colorRevenue" x1="0" y1="0" x2="0" y2="1">
-                        <stop offset="5%" stopColor="#ec4899" stopOpacity={0.25} />
-                        <stop offset="95%" stopColor="#ec4899" stopOpacity={0.0} />
-                      </linearGradient>
-                      <linearGradient id="colorProfit" x1="0" y1="0" x2="0" y2="1">
-                        <stop offset="5%" stopColor="#10b981" stopOpacity={0.25} />
-                        <stop offset="95%" stopColor="#10b981" stopOpacity={0.0} />
-                      </linearGradient>
-                    </defs>
-                    <CartesianGrid strokeDasharray="3 3" stroke="#1f1f22" vertical={false} />
-                    <XAxis 
-                      dataKey="date" 
-                      stroke="#52525b" 
-                      fontSize={10} 
-                      tickLine={false} 
-                      axisLine={false}
-                      dy={8}
-                      fontFamily="JetBrains Mono"
-                    />
-                    <YAxis 
-                      stroke="#52525b" 
-                      fontSize={10} 
-                      tickLine={false} 
-                      axisLine={false}
-                      tickFormatter={(val) => `R$ ${val}`}
-                      dx={-8}
-                      fontFamily="JetBrains Mono"
-                    />
-                    <Tooltip content={<CustomTooltip />} cursor={{ stroke: '#52525b', strokeWidth: 1, strokeDasharray: '3 3' }} />
-                    <Area 
-                      type="monotone" 
-                      dataKey="value" 
-                      stroke="#ec4899" 
-                      strokeWidth={2.5}
-                      fillOpacity={1} 
-                      fill="url(#colorRevenue)" 
-                    />
-                    <Area 
-                      type="monotone" 
-                      dataKey="profit" 
-                      stroke="#10b981" 
-                      strokeWidth={2.5}
-                      fillOpacity={1} 
-                      fill="url(#colorProfit)" 
-                    />
-                  </AreaChart>
-                </ResponsiveContainer>
-              </div>
-            </div>
+          <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-emerald-500/20">
+            <button
+              type="button"
+              onClick={() => handleSendPedidoAnotado(lastCleanRegisteredSale)}
+              className="px-3.5 py-2 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-extrabold transition-all flex items-center gap-1.5 cursor-pointer active:scale-95 shadow-sm"
+            >
+              <MessageSquare className="h-3.5 w-3.5" />
+              <span>Enviar no WhatsApp</span>
+            </button>
 
-            {/* Premium Bento Grid KPIs */}
-            <div className="md:col-span-4 space-y-4 self-stretch flex flex-col justify-between">
-              {/* Today's revenue & Today's profit */}
-              <div className="group border border-emerald-500/15 hover:border-emerald-500/25 bg-emerald-500/[0.01] hover:bg-emerald-500/[0.03] rounded-xl p-4 transition-all duration-300">
-                <div className="flex items-center justify-between mb-1.5">
-                  <span className="text-[10px] text-zinc-500 uppercase font-black tracking-wider block font-mono">Faturamento de Hoje</span>
-                  <span className="text-[9px] font-extrabold bg-emerald-500/10 border border-emerald-500/20 text-emerald-400 px-1.5 py-0.5 rounded tracking-wide">AO VIVO</span>
-                </div>
-                <div className="flex items-baseline justify-between gap-2">
-                  <div className="flex items-baseline gap-2">
-                    <span className="text-2xl font-black text-emerald-400 font-sans tracking-tight">R$ {todayRevenue.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}</span>
-                    <span className="text-[10px] text-zinc-500 font-bold">faturado</span>
-                  </div>
-                  <div className="text-right">
-                    <span className="text-[9px] uppercase font-bold text-zinc-400 block font-mono">Lucro de Hoje</span>
-                    <span className="text-base font-black text-emerald-300 font-sans" title="Lucro total gerado hoje, incluindo vendas e acréscimos adicionados hoje a pedidos anteriores">
-                      R$ {todayProfit.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
-                    </span>
-                  </div>
-                </div>
-              </div>
+            <button
+              type="button"
+              onClick={() => {
+                setViewedSale(lastCleanRegisteredSale);
+                setShowCleanReceiptModal(true);
+              }}
+              className="px-3.5 py-2 bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-zinc-100 rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer active:scale-95"
+            >
+              <Printer className="h-3.5 w-3.5 text-brand-pink" />
+              <span>Ver / Imprimir Recibo</span>
+            </button>
 
-              {/* Average Daily */}
-              <div className="group border border-zinc-800 hover:border-zinc-700 bg-zinc-950/30 hover:bg-zinc-950/55 rounded-xl p-4 transition-all duration-300">
-                <span className="text-[10px] text-zinc-500 uppercase font-bold tracking-wider block mb-1.5 font-mono">Média Diária ({billingPeriod}D)</span>
-                <div className="flex items-baseline gap-1.5">
-                  <span className="text-xl font-bold text-zinc-150 tracking-tight font-sans">R$ {averageDailyRevenue.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}</span>
-                </div>
-              </div>
+            <button
+              type="button"
+              onClick={() => setLastCleanRegisteredSale(null)}
+              className="px-3.5 py-2 bg-brand-pink hover:brightness-110 text-black rounded-xl text-xs font-black transition-all flex items-center gap-1.5 cursor-pointer active:scale-95"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              <span>Registrar Outro Pedido</span>
+            </button>
 
-              {/* Peak Revenue day */}
-              <div className="group border border-zinc-800 hover:border-zinc-700 bg-zinc-950/30 hover:bg-zinc-950/55 rounded-xl p-4 transition-all duration-300">
-                <span className="text-[10px] text-zinc-500 uppercase font-bold tracking-wider block mb-1.5 font-mono">Pico do Período</span>
-                <div className="flex items-center justify-between">
-                  <span className="text-lg font-bold text-zinc-200">
-                    R$ {peakRevenueDay.value.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
-                  </span>
-                  <span className="text-[10px] font-bold text-zinc-500 bg-zinc-900 border border-zinc-800 px-2 py-0.5 rounded font-mono">
-                    Dia {peakRevenueDay.date}
-                  </span>
-                </div>
-              </div>
-
-              {/* Active Pipeline Orders */}
-              <div className="group border border-amber-500/15 hover:border-amber-500/25 bg-amber-500/[0.01] hover:bg-amber-500/[0.03] rounded-xl p-4 transition-all duration-300">
-                <span className="text-[10px] text-zinc-500 uppercase font-black tracking-wider block mb-1.5 font-mono">Pipeline em Andamento</span>
-                <div className="flex items-center justify-between">
-                  <span className="text-xl font-black text-amber-400">
-                    {activeOrdersCount} {activeOrdersCount === 1 ? 'Pedido' : 'Pedidos'}
-                  </span>
-                  <span className="text-[10px] font-extrabold text-amber-500/80 bg-amber-500/10 border border-amber-500/20 px-2 py-0.5 rounded tracking-wide font-mono">
-                    ATIVOS
-                  </span>
-                </div>
-              </div>
-            </div>
-          </div>
-
-          {/* New Green Closed Orders Metric Section (Preserving functionality) */}
-          <div id="closed-orders-metric-container" className="mt-8 pt-6 border-t border-zinc-850/70 flex flex-col sm:flex-row sm:items-center justify-between gap-4 relative z-10">
-            <div className="flex items-center gap-3">
-              <div id="closed-orders-icon-badge" className="p-2.5 bg-emerald-500/10 border border-emerald-500/20 rounded-xl text-emerald-400 shadow-sm shadow-emerald-500/5">
-                <CheckSquare className="h-5 w-5" />
-              </div>
-              <div>
-                <span className="block text-[10px] text-zinc-500 uppercase font-black tracking-wider font-mono">Filtro de Pedidos Fechados</span>
-                <span id="closed-orders-count-value" className="text-[15px] font-extrabold text-emerald-400 mt-0.5 block">
-                  {closedOrdersCount} {closedOrdersCount === 1 ? 'pedido fechado' : 'pedidos fechados'} no filtro
-                </span>
-              </div>
-            </div>
-            
-            <div id="closed-orders-date-selector" className="flex items-center gap-2.5 bg-black/50 px-3.5 py-2 rounded-xl border border-zinc-800/80 shadow-md">
-              <span className="text-[10.5px] text-zinc-400 font-bold select-none uppercase tracking-wider font-mono">Início do Filtro:</span>
-              <input
-                id="metric-start-date-picker"
-                type="date"
-                value={metricStartDate}
-                onChange={(e) => setMetricStartDate(e.target.value)}
-                className="px-3 py-1 bg-zinc-950 border border-zinc-800 hover:border-zinc-700/80 rounded-lg focus:outline-none focus:ring-2 focus:ring-brand-pink/40 text-zinc-200 text-xs font-mono h-8 cursor-pointer transition-colors"
-              />
-            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setViewedSale(lastCleanRegisteredSale);
+                setIsCleanOrderMode(false);
+              }}
+              className="px-3 py-2 bg-zinc-950/70 hover:bg-zinc-900 border border-zinc-800 text-zinc-400 hover:text-zinc-200 rounded-xl text-xs font-semibold transition-all cursor-pointer sm:ml-auto"
+            >
+              Ver no Painel Completo
+            </button>
           </div>
         </div>
       )}
 
-      {/* LEFT COLUMN: Launch Sale Form & Sales History (8 cols) */}
-      <div className="lg:col-span-7 space-y-8 no-print">
+      {/* CHART SECTION: Isolado em componente memoizado (não recarrega ao clicar no formulário e não monta na Tela Limpa) */}
+      {!isCleanOrderMode && isAdmin && (
+        <SalesRevenueDashboard sales={sales} products={products} />
+      )}
+
+      {/* LEFT COLUMN (ou centralizado na Tela Limpa): Launch Sale Form */}
+      <div className={`${isCleanOrderMode ? 'lg:col-span-12 max-w-3xl w-full mx-auto' : 'lg:col-span-7'} space-y-8 no-print`}>
         
         {/* Launch Sale Form Card */}
-        <div className="bg-zinc-900 rounded-2xl border border-zinc-800/80 p-6 shadow-md">
-          <div className="flex items-center gap-2 mb-6">
-            <div className="p-2 bg-brand-pink/10 border border-brand-pink/20 rounded-lg text-brand-pink">
-              <ShoppingBag className="h-5 w-5" />
+        <div className={`bg-zinc-900 rounded-2xl border p-6 shadow-md ${isCleanOrderMode ? 'border-emerald-500/35 shadow-emerald-950/20' : 'border-zinc-800/80'}`}>
+          <div className="flex items-center justify-between gap-2 mb-6 flex-wrap">
+            <div className="flex items-center gap-2">
+              <div className={`p-2 border rounded-lg ${isCleanOrderMode ? 'bg-emerald-500/15 border-emerald-500/30 text-emerald-400' : 'bg-brand-pink/10 border-brand-pink/20 text-brand-pink'}`}>
+                {isCleanOrderMode ? <Zap className="h-5 w-5" /> : <ShoppingBag className="h-5 w-5" />}
+              </div>
+              <div>
+                <h2 className="font-display font-semibold text-xl text-zinc-100">
+                  {isCleanOrderMode ? 'Novo Pedido — Tela Limpa' : 'Lançar Nova Venda'}
+                </h2>
+                {isCleanOrderMode && (
+                  <p className="text-[11px] text-emerald-400/90 font-medium">
+                    Modo ultra leve ativo: sem gráficos nem histórico carregados em segundo plano.
+                  </p>
+                )}
+              </div>
             </div>
-            <h2 className="font-display font-semibold text-xl text-zinc-100">Lançar Nova Venda</h2>
           </div>
 
           <form onSubmit={handleRegisterSale} className="space-y-5">
@@ -3657,40 +3111,27 @@ Muito obrigado pela preferência! Oxente Festeje 🎈
                       className="w-full px-3 py-1.5 bg-black border border-sky-900/40 rounded-lg text-xs font-bold text-sky-300 font-mono tracking-wider focus:outline-none focus:ring-1 focus:ring-sky-500 placeholder-zinc-700 uppercase"
                     />
                     
-                    {/* Sibling orders helper */}
-                    {cliente.trim().length >= 3 && (() => {
-                      const clientNamePrefix = cliente.trim().split(' ')[0].toLowerCase();
-                      const siblingActiveSales = sales.filter(s => 
-                        s.numeroPedido && 
-                        s.cliente && 
-                        s.cliente.trim().toLowerCase().includes(clientNamePrefix) && 
-                        s.statusProducao !== 'Entregue'
-                      );
-                      
-                      if (siblingActiveSales.length > 0) {
-                        return (
-                          <div className="mt-2 space-y-1">
-                            <span className="block text-[9px] text-sky-400 font-bold uppercase select-none">
-                              Sugestões de pedidos do mesmo cliente para vincular:
-                            </span>
-                            <div className="flex flex-wrap gap-1.5">
-                              {siblingActiveSales.map(sib => (
-                                <button
-                                  key={sib.id}
-                                  type="button"
-                                  onClick={() => setPedidoVinculoNumero(sib.numeroPedido || '')}
-                                  className="px-2 py-1 bg-sky-950/40 hover:bg-sky-900/50 text-sky-300 border border-sky-900/40 hover:border-sky-500 rounded text-[9px] font-mono transition-colors flex items-center gap-1 cursor-pointer"
-                                >
-                                  <span>#{sib.numeroPedido}</span>
-                                  <span className="opacity-60">({sib.produtoNome})</span>
-                                </button>
-                              ))}
-                            </div>
-                          </div>
-                        );
-                      }
-                      return null;
-                    })()}
+                    {/* Sibling orders helper (memoizado e com debounce) */}
+                    {siblingActiveSales.length > 0 && (
+                      <div className="mt-2 space-y-1">
+                        <span className="block text-[9px] text-sky-400 font-bold uppercase select-none">
+                          Sugestões de pedidos do mesmo cliente para vincular:
+                        </span>
+                        <div className="flex flex-wrap gap-1.5">
+                          {siblingActiveSales.map(sib => (
+                            <button
+                              key={sib.id}
+                              type="button"
+                              onClick={() => setPedidoVinculoNumero(sib.numeroPedido || '')}
+                              className="px-2 py-1 bg-sky-950/40 hover:bg-sky-900/50 text-sky-300 border border-sky-900/40 hover:border-sky-500 rounded text-[9px] font-mono transition-colors flex items-center gap-1 cursor-pointer"
+                            >
+                              <span>#{sib.numeroPedido}</span>
+                              <span className="opacity-60">({sib.produtoNome})</span>
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
                   </div>
                 </div>
               )}
@@ -3752,609 +3193,83 @@ Muito obrigado pela preferência! Oxente Festeje 🎈
 
       </div>
 
-      {/* RIGHT COLUMN: Interactive Receipt Preview (5 cols) */}
-      <div ref={receiptColRef} className="lg:col-span-5 flex flex-col justify-start scroll-mt-6">
-        {viewedSale ? (
-          <Receipt 
-            sale={viewedSale} 
-            storeInfo={storeInfo} 
-            onUpdateSale={onUpdateSale} 
-            products={products}
-            onEdit={() => setEditingSale(viewedSale)}
-          />
-        ) : (
-          <div className="no-print bg-zinc-900 rounded-2xl border border-zinc-800 border-dashed p-10 text-center text-zinc-500 h-full flex flex-col items-center justify-center min-h-[350px]">
-            <FileText className="h-12 w-12 text-zinc-700 stroke-1 mb-3" />
-            <p className="font-medium text-zinc-400 text-sm">Nenhum recibo ativo</p>
-            <p className="text-xs text-zinc-500 max-w-[230px] mx-auto mt-1">
-              Registre uma venda ou selecione uma compra do histórico para verificar o recibo térmico imprimível.
-            </p>
-          </div>
-        )}
-      </div>
-
-      {/* Sales History Log Table - Spans all 12 columns for extra breathing room */}
-      <div className="lg:col-span-12 no-print bg-zinc-900 rounded-2xl border border-zinc-800/80 p-6 shadow-md w-full">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-5">
-            <div className="flex items-center gap-2">
-              <div className="p-2 bg-brand-pink/10 border border-brand-pink/20 rounded-lg text-brand-pink">
-                <FileText className="h-5 w-5" />
-              </div>
-              <h2 className="font-display font-semibold text-xl text-zinc-100">Histórico de Vendas</h2>
-            </div>
-            <span className="self-start sm:self-auto text-xs bg-zinc-950 border border-zinc-800 px-2.5 py-1 rounded-full text-zinc-400 font-bold whitespace-nowrap">
-              {sales.length.toLocaleString('pt-BR')} {sales.length === 1 ? 'venda registrada' : 'vendas registradas'}
-            </span>
-          </div>
-
-          {/* Search Box */}
-          {sales.length > 0 && (
-            <div className="space-y-3 mb-5">
-              <div className="relative">
-                <span className="absolute left-3 top-2.5 text-zinc-500">
-                  <Search className="h-4 w-4" />
-                </span>
-                <input
-                  type="text"
-                  name={salesSearchFieldName}
-                  autoComplete="off"
-                  aria-autocomplete="none"
-                  autoCorrect="off"
-                  autoCapitalize="off"
-                  spellCheck={false}
-                  data-lpignore="true"
-                  data-1p-ignore="true"
-                  data-bwignore="true"
-                  data-form-type="other"
-                  readOnly={!isSalesSearchEditable || Boolean(saleIdToDelete)}
-                  disabled={Boolean(saleIdToDelete)}
-                  onPointerDown={(e) => {
-                    if (!saleIdToDelete) {
-                      e.currentTarget.readOnly = false;
-                      setIsSalesSearchEditable(true);
-                    }
-                  }}
-                  onTouchStart={(e) => {
-                    if (!saleIdToDelete) {
-                      e.currentTarget.readOnly = false;
-                      setIsSalesSearchEditable(true);
-                    }
-                  }}
-                  onFocus={(e) => {
-                    if (!saleIdToDelete) {
-                      e.currentTarget.readOnly = false;
-                      setIsSalesSearchEditable(true);
-                    }
-                  }}
-                  onBlur={() => setIsSalesSearchEditable(false)}
-                  placeholder="Pesquisar por nome do cliente, telefone, produto ou pedido (#)..."
-                  value={salesSearchTerm}
-                  onChange={(e) => {
-                    if (!isSalesSearchEditable || saleIdToDelete) return;
-                    setSalesSearchTerm(e.target.value);
-                  }}
-                  className="w-full pl-9 pr-10 py-2 bg-black border border-zinc-850 rounded-xl focus:outline-none focus:ring-2 focus:ring-brand-pink/50 focus:border-brand-pink text-zinc-100 placeholder-zinc-650 text-xs transition-colors disabled:opacity-50"
-                />
-                {salesSearchTerm && (
-                  <button
-                    type="button"
-                    onClick={() => setSalesSearchTerm('')}
-                    className="absolute right-3 top-2 text-zinc-500 hover:text-zinc-200 transition-colors cursor-pointer p-1 rounded-md"
-                    title="Limpar pesquisa"
-                  >
-                    <X className="h-3.5 w-3.5" />
-                  </button>
-                )}
-              </div>
-
-              {/* Banner avisando que há resultados fora do período selecionado */}
-              {otherDatesMatchesCount > 0 && (
-                <div className="flex items-center justify-between p-2.5 bg-brand-pink/10 border border-brand-pink/30 rounded-xl text-xs">
-                  <span className="text-zinc-300">
-                    🔍 Encontrado(s) <strong className="text-brand-pink">{otherDatesMatchesCount}</strong> pedido(s) correspondente(s) em <strong>outras datas</strong>.
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => setDateFilter('all')}
-                    className="px-3 py-1 bg-brand-pink text-black font-bold rounded-lg hover:bg-brand-pink/90 text-xs transition-colors cursor-pointer whitespace-nowrap ml-2 shadow-xs active:scale-95"
-                  >
-                    Ver todas as datas
-                  </button>
-                </div>
-              )}
-
-              {/* Date Filters Row */}
-              <div className="flex flex-wrap gap-2 items-center bg-black/30 p-2 border border-zinc-850/85 rounded-xl">
-                <span className="text-[9px] font-black uppercase text-zinc-500 font-mono pl-1.5 select-none mr-1.5">Período:</span>
-                <button
-                  type="button"
-                  onClick={() => setDateFilter('all')}
-                  className={`px-3 py-1.5 text-[10px] font-bold rounded-lg transition-all cursor-pointer flex items-center gap-1 ${
-                    dateFilter === 'all' 
-                      ? 'bg-brand-pink text-black shadow-md shadow-brand-pink/15 font-extrabold' 
-                      : 'text-zinc-400 hover:text-zinc-150 hover:bg-zinc-900/50'
-                  }`}
-                >
-                  Tudo
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setDateFilter('today')}
-                  className={`px-3 py-1.5 text-[10px] font-bold rounded-lg transition-all cursor-pointer flex items-center gap-1 ${
-                    dateFilter === 'today' 
-                      ? 'bg-brand-pink text-black shadow-md shadow-brand-pink/15 font-extrabold' 
-                      : 'text-zinc-400 hover:text-zinc-150 hover:bg-zinc-900/50'
-                  }`}
-                >
-                  Hoje
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setDateFilter('yesterday')}
-                  className={`px-3 py-1.5 text-[10px] font-bold rounded-lg transition-all cursor-pointer flex items-center gap-1 ${
-                    dateFilter === 'yesterday' 
-                      ? 'bg-brand-pink text-black shadow-md shadow-brand-pink/15 font-extrabold' 
-                      : 'text-zinc-400 hover:text-zinc-150 hover:bg-zinc-900/50'
-                  }`}
-                >
-                  Ontem
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setDateFilter('7days')}
-                  className={`px-3 py-1.5 text-[10px] font-bold rounded-lg transition-all cursor-pointer flex items-center gap-1 ${
-                    dateFilter === '7days' 
-                      ? 'bg-brand-pink text-black shadow-md shadow-brand-pink/15 font-extrabold' 
-                      : 'text-zinc-400 hover:text-zinc-150 hover:bg-zinc-900/50'
-                  }`}
-                >
-                  Esta Semana
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setDateFilter('this_month')}
-                  className={`px-3 py-1.5 text-[10px] font-bold rounded-lg transition-all cursor-pointer flex items-center gap-1 ${
-                    dateFilter === 'this_month' 
-                      ? 'bg-brand-pink text-black shadow-md shadow-brand-pink/15 font-extrabold' 
-                      : 'text-zinc-400 hover:text-zinc-150 hover:bg-zinc-900/50'
-                  }`}
-                >
-                  Este Mês
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setDateFilter('custom')}
-                  className={`px-3 py-1.5 text-[10px] font-bold rounded-lg transition-all cursor-pointer flex items-center gap-1 ${
-                    dateFilter === 'custom' 
-                      ? 'bg-brand-pink text-black shadow-md shadow-brand-pink/15 font-extrabold' 
-                      : 'text-zinc-400 hover:text-zinc-150 hover:bg-zinc-900/50'
-                  }`}
-                >
-                  <Calendar className="h-3 w-3 shrink-0" />
-                  Personalizado
-                </button>
-
-                {dateFilter === 'custom' && (
-                  <div className="flex items-center gap-1.5 sm:ml-auto animate-fade-in text-[10px] text-zinc-405 pr-1 py-1 sm:py-0 w-full sm:w-auto">
-                    <input
-                      type="date"
-                      value={startDateStr}
-                      onChange={(e) => setStartDateStr(e.target.value)}
-                      className="px-2 py-1 bg-black border border-zinc-800 rounded-lg focus:outline-none focus:ring-1 focus:ring-brand-pink text-zinc-200 text-[10px] font-mono h-6 shrink-0"
-                    />
-                    <span>até</span>
-                    <input
-                      type="date"
-                      value={endDateStr}
-                      onChange={(e) => setEndDateStr(e.target.value)}
-                      className="px-2 py-1 bg-black border border-zinc-800 rounded-lg focus:outline-none focus:ring-1 focus:ring-brand-pink text-zinc-200 text-[10px] font-mono h-6 shrink-0"
-                    />
-                  </div>
-                )}
-
-                {/* Avulso Orders Filter Button (Admin only) */}
-                {isAdmin && (
-                  <button
-                    type="button"
-                    onClick={() => setFilterOnlyAvulso(prev => !prev)}
-                    className={`px-3 py-1.5 text-[10px] font-bold rounded-lg transition-all cursor-pointer flex items-center gap-1.5 border sm:ml-auto ${
-                      filterOnlyAvulso
-                        ? 'bg-purple-600 text-white border-purple-400 shadow-md shadow-purple-900/30 font-extrabold'
-                        : 'bg-purple-950/30 text-purple-300 border-purple-900/50 hover:bg-purple-900/40 hover:text-purple-100 hover:border-purple-600'
-                    }`}
-                    title="Filtrar e exibir apenas pedidos tirados como avulso para conferir custos e lucros"
-                  >
-                    <Package className="h-3.5 w-3.5 text-purple-300" />
-                    <span>Pedidos Avulsos ({avulsoSalesCount})</span>
-                    {filterOnlyAvulso && (
-                      <span className="bg-white/20 text-white text-[9px] px-1.5 py-0.2 rounded-full font-mono">
-                        Ativo ✕
-                      </span>
-                    )}
-                  </button>
-                )}
-              </div>
-
-              {/* Optional Show Old Delivered Sales Toggle */}
-              {dateFilter === 'all' && (
-                <div className="flex items-center pl-1.5 select-none animate-fade-in">
-                  <label className="flex items-center gap-2 cursor-pointer group text-[10px] font-bold text-zinc-450 hover:text-zinc-200 transition-colors">
-                    <input
-                      type="checkbox"
-                      checked={showOldDeliveredSales}
-                      onChange={(e) => setShowOldDeliveredSales(e.target.checked)}
-                      className="rounded border-zinc-800 bg-black text-brand-pink focus:ring-brand-pink/35 h-3.5 w-3.5 cursor-pointer accent-brand-pink"
-                    />
-                    <span>Exibir entregues antigos (+15 dias) no histórico completo</span>
-                  </label>
-                </div>
-              )}
-
-              {/* Financial Performance Overview for main registered user only */}
-              {isAdmin && (
-                <div className="grid grid-cols-2 sm:grid-cols-5 gap-3 bg-zinc-950/30 p-3.5 border border-zinc-850/60 rounded-xl animate-fade-in select-none text-left">
-                  <div>
-                    <span className="block text-[9px] text-zinc-500 uppercase font-black tracking-wider">Faturado Período</span>
-                    <span className="text-sm font-bold text-zinc-200">R$ {getTotalsAndProfit.revenue.toFixed(2)}</span>
-                  </div>
-                  <div>
-                    <span className="block text-[9px] text-zinc-500 uppercase font-black tracking-wider">Quant. Vendas</span>
-                    <span className="text-sm font-bold text-blue-400">{getTotalsAndProfit.salesCount}</span>
-                  </div>
-                  <div>
-                    <span className="block text-[9px] text-zinc-500 uppercase font-black tracking-wider">Custo Estimado</span>
-                    <span className="text-sm font-bold text-zinc-400">R$ {getTotalsAndProfit.cost.toFixed(2)}</span>
-                  </div>
-                  <div>
-                    <span className="block text-[9px] text-zinc-500 uppercase font-black tracking-wider">Lucro Estimado</span>
-                    <span className="text-sm font-bold text-brand-pink">R$ {getTotalsAndProfit.profit.toFixed(2)}</span>
-                  </div>
-                  <div>
-                    <span className="block text-[9px] text-zinc-500 uppercase font-black tracking-wider">Margem Líquida</span>
-                    <span className="text-sm font-bold text-emerald-450">{getTotalsAndProfit.margin.toFixed(1)}%</span>
-                  </div>
-                </div>
-              )}
-            </div>
-          )}
-
-          {sales.length === 0 ? (
-            <div className="p-6 text-center text-zinc-500 text-sm">
-              Nenhuma venda registrada ainda no sistema.
-            </div>
-          ) : displayedSales.length === 0 ? (
-            <div className="p-8 text-center bg-black/25 rounded-xl border border-dashed border-zinc-850 space-y-2.5">
-              <p className="text-zinc-300 text-sm font-semibold">Nenhum resultado encontrado</p>
-              <p className="text-xs text-zinc-500 max-w-md mx-auto">
-                {salesSearchTerm 
-                  ? `Nenhuma venda encontrada para "${salesSearchTerm}" no período selecionado.` 
-                  : 'Tente redefinir a busca por cliente, produto ou período para encontrar registros históricos.'}
-              </p>
-              {otherDatesMatchesCount > 0 && (
-                <div className="pt-2">
-                  <button
-                    type="button"
-                    onClick={() => setDateFilter('all')}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-brand-pink text-black text-xs font-bold rounded-xl hover:bg-brand-pink/90 transition-all cursor-pointer shadow-xs active:scale-95"
-                  >
-                    <span>Exibir {otherDatesMatchesCount} venda(s) encontrada(s) em outras datas</span>
-                  </button>
-                </div>
-              )}
-            </div>
+      {/* RIGHT COLUMN: Interactive Receipt Preview (5 cols) — somente no Painel Completo */}
+      {!isCleanOrderMode && (
+        <div ref={receiptColRef} className="lg:col-span-5 flex flex-col justify-start scroll-mt-6">
+          {viewedSale ? (
+            <Receipt 
+              sale={viewedSale} 
+              storeInfo={storeInfo} 
+              onUpdateSale={onUpdateSale} 
+              products={products}
+              onEdit={handleEditViewedSale}
+            />
           ) : (
-            <div 
-              className="max-h-[550px] overflow-y-auto pr-1 custom-scrollbar border border-zinc-850/60 rounded-xl bg-black/10"
-              onScroll={(e) => {
-                const target = e.currentTarget;
-                if (target.scrollHeight - target.scrollTop <= target.clientHeight + 60) {
-                  if (visibleSalesCount < displayedSales.length) {
-                    setVisibleSalesCount(prev => Math.min(prev + 25, displayedSales.length));
-                  }
-                }
-              }}
-            >
-              <div className="overflow-x-auto">
-                <table className="w-full text-left text-xs text-zinc-300 border-collapse">
-                  <thead>
-                    <tr className="border-b border-zinc-800 text-zinc-500 font-medium sticky top-0 bg-zinc-900 z-10">
-                      <th className="py-2.5 px-3 font-semibold">Cliente</th>
-                      <th className="py-2.5 font-semibold">Produto</th>
-                      <th className="py-2.5 font-semibold text-center">Quant.</th>
-                      <th className="py-2.5 font-semibold text-right">Total</th>
-                      <th className="py-2.5 font-semibold text-right pr-3">Ações</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-zinc-800/40">
-                    {sortedDisplayedSales
-                      .slice(0, visibleSalesCount)
-                      .map((sale) => {
-                      const isActive = viewedSale?.id === sale.id;
-                      const costInfo = getSaleCostInfo(sale, products);
-                      return (
-                        <tr 
-                          key={sale.id}
-                          onClick={() => handleSelectSaleForReceipt(sale)}
-                          className={`hover:bg-zinc-800/30 transition-colors cursor-pointer select-none ${
-                            isActive ? 'bg-brand-pink/10 font-semibold text-brand-pink border-l-2 border-brand-pink' : ''
-                          }`}
-                          title="Clique neste pedido para visualizar o recibo térmico"
-                        >
-                          <td className="py-3 px-3 max-w-[125px] truncate">
-                            <div className="flex items-center gap-1.5 flex-wrap">
-                              <span className="font-semibold text-zinc-100">{sale.cliente}</span>
-                              {sale.numeroPedido ? (
-                                <span className="bg-zinc-800 text-brand-pink text-[9px] font-mono px-1 py-0.5 rounded tracking-wider leading-none" title={`Número do Pedido: ${sale.numeroPedido}`}>
-                                  #{sale.numeroPedido}
-                                </span>
-                              ) : (
-                                <span className="bg-amber-950/45 text-amber-450 border border-amber-900/40 text-[8.5px] font-bold font-sans px-1.5 py-0.5 rounded uppercase tracking-wider leading-none">
-                                  Orçamento
-                                </span>
-                              )}
-                            </div>
-                            {sale.telefoneCliente && (
-                              <div className="text-[10px] text-zinc-500 font-mono mt-0.5" title={sale.telefoneCliente}>
-                                {sale.telefoneCliente}
-                              </div>
-                            )}
-                            {sale.dataRetirada && (
-                              <div className="text-[10px] text-amber-500 font-mono font-medium mt-0.5 flex items-center gap-1" title="Data planejada de retirada">
-                                <span>📅</span>
-                                <span>{new Date(sale.dataRetirada + 'T12:00:00').toLocaleDateString('pt-BR')}</span>
-                              </div>
-                            )}
-                          </td>
-                          <td className="py-3 max-w-[155px] truncate text-zinc-200">
-                            <div className="font-semibold truncate" title={sale.produtoNome}>{sale.produtoNome}</div>
-                            {sale.itens && sale.itens.length > 0 && (
-                              <div className="text-[10px] text-zinc-500 truncate mt-0.5" title={sale.itens.map(it => `${it.quantidade}x ${it.produtoNome}`).join(', ')}>
-                                {sale.itens.map(it => `${it.quantidade}x ${it.produtoNome}`).join(', ')}
-                              </div>
-                            )}
-
-                            {/* Status de Produção */}
-                            {sale.status === 'Orçamento' ? (
-                              <span className="inline-flex items-center gap-1 text-[9px] font-bold px-1.5 py-0.5 rounded-md mt-1 border border-amber-950/40 bg-amber-955/20 text-amber-400">
-                                📄 Orçamento
-                              </span>
-                            ) : sale.statusProducao ? (
-                              <span className={`inline-flex items-center gap-1 text-[9px] font-bold px-1.5 py-0.5 rounded-md mt-1 border border-zinc-800 ${
-                                sale.statusProducao === 'Agendado' ? 'bg-blue-900/10 text-blue-400 border-blue-900/30' :
-                                sale.statusProducao === 'Em Produção' ? 'bg-amber-900/10 text-amber-400 border-amber-900/30' :
-                                sale.statusProducao === 'Pronto para Retirada' ? 'bg-purple-900/10 text-purple-400 border-purple-900/30 animate-pulse-slow' :
-                                sale.statusProducao === 'Agendado para Entrega' ? 'bg-sky-950/20 text-sky-400 border-sky-800/30 font-bold' :
-                                'bg-emerald-900/10 text-emerald-400 border-emerald-900/30'
-                              }`}>
-                                {sale.statusProducao === 'Agendado' ? '📅 Agendado' :
-                                 sale.statusProducao === 'Em Produção' ? '🔨 Em Produção' :
-                                 sale.statusProducao === 'Pronto para Retirada' ? '✨ Pronto' :
-                                 sale.statusProducao === 'Agendado para Entrega' ? '🚚 Agendado Entrega' :
-                                 '🤝 Entregue'}
-                              </span>
-                            ) : null}
-
-                            {/* Badge Sinalizador de Preço de Custo e Identificação (Visível apenas para Administrador) */}
-                            {isAdmin && (
-                              <div className="mt-1 flex flex-wrap items-center gap-1">
-                                {costInfo.isAvulso ? (
-                                  <span
-                                    className={`inline-flex items-center gap-1 text-[9px] font-mono font-bold px-1.5 py-0.5 rounded border leading-tight ${
-                                      costInfo.hasExplicitCost
-                                        ? 'bg-purple-950/80 text-purple-200 border-purple-800/80 shadow-[0_0_8px_rgba(168,85,247,0.15)]'
-                                        : 'bg-amber-950/80 text-amber-300 border-amber-700/80 animate-pulse'
-                                    }`}
-                                    title={
-                                      costInfo.hasExplicitCost
-                                        ? `📦 Pedido Avulso\n• Custo total: R$ ${costInfo.totalCusto.toFixed(2)}\n• Lucro líquido: R$ ${costInfo.lucro.toFixed(2)} (${costInfo.margem}%)\n• Status do custo: Informado manualmente (OK)`
-                                        : `📦 Pedido Avulso com Custo Estimado (R$ ${costInfo.totalCusto.toFixed(2)})\n• Clique no botão "Editar Custo" ao lado para conferir ou ajustar o custo real se necessário!`
-                                    }
-                                  >
-                                    <Package className="h-3 w-3 text-purple-400 shrink-0" />
-                                    <span>📦 Avulso</span>
-                                    <span className="text-zinc-500 font-sans">•</span>
-                                    <span className="text-amber-300/90 font-mono">Custo R$ {costInfo.totalCusto.toFixed(2)}</span>
-                                    {costInfo.hasExplicitCost ? (
-                                      <span className="text-emerald-400 text-[8px] bg-emerald-950/80 border border-emerald-800/60 px-1 py-0.2 rounded font-sans ml-0.5" title="Preço de custo conferido">
-                                        ✓ OK
-                                      </span>
-                                    ) : (
-                                      <span className="text-amber-300 text-[8px] bg-amber-950/80 border border-amber-700/60 px-1 py-0.2 rounded font-sans font-bold ml-0.5 underline" title="Recomenda-se conferir o preço de custo">
-                                        Revisar
-                                      </span>
-                                    )}
-                                  </span>
-                                ) : (
-                                  <span
-                                    className="inline-flex items-center gap-1 text-[9px] font-mono font-bold px-1.5 py-0.5 rounded border leading-tight bg-zinc-900/90 text-zinc-300 border-zinc-750/90 shadow-sm"
-                                    title={`🏷️ Pedido do Catálogo\n• Custo total: R$ ${costInfo.totalCusto.toFixed(2)}\n• Lucro líquido: R$ ${costInfo.lucro.toFixed(2)} (${costInfo.margem}%)\n• Baseado no cadastro de produtos`}
-                                  >
-                                    <span className="text-zinc-400 font-sans">Custo</span>
-                                    <span className="text-zinc-200 font-mono">R$ {costInfo.totalCusto.toFixed(2)}</span>
-                                    {costInfo.hasExplicitCost ? (
-                                      <span className="text-emerald-400 text-[8px] bg-emerald-950/80 border border-emerald-800/60 px-1 py-0.2 rounded font-sans ml-0.5" title="Preço de custo cadastrado no catálogo">
-                                        ✓ OK
-                                      </span>
-                                    ) : (
-                                      <span className="text-zinc-400 text-[8px] bg-zinc-800/80 border border-zinc-700 px-1 py-0.2 rounded font-sans ml-0.5" title="Custo calculado pelo catálogo (estimado)">
-                                        Catálogo
-                                      </span>
-                                    )}
-                                  </span>
-                                )}
-                              </div>
-                            )}
-                          </td>
-                          <td className="py-3 text-center font-bold">{sale.quantidade}</td>
-                          <td className="py-3 text-right">
-                            <div className="font-bold text-zinc-100">R$ {sale.total.toFixed(2)}</div>
-                            {sale.status === 'Orçamento' ? (
-                              <div className="text-[10px] text-zinc-500 font-medium font-mono">
-                                Proposta
-                              </div>
-                            ) : sale.valorFaltante && sale.valorFaltante > 0 ? (
-                              <div className="text-[10px] text-red-400 font-semibold font-mono" title={`Faltando: R$ ${sale.valorFaltante.toFixed(2)}`}>
-                                Falta: R$ {sale.valorFaltante.toFixed(2)}
-                              </div>
-                            ) : (
-                              <div className="text-[9px] text-emerald-500 opacity-85 font-medium" title="Pago integralmente">
-                                Pago
-                              </div>
-                            )}
-                            {/* Destaque de Lucro (Visível apenas para Administrador) */}
-                            {isAdmin && (
-                              <div
-                                className={`text-[9px] font-mono font-bold mt-0.5 flex items-center justify-end gap-1 ${
-                                  costInfo.isAvulso ? 'text-purple-300' : 'text-emerald-400/90'
-                                }`}
-                                title={`Lucro líquido calculado: R$ ${costInfo.lucro.toFixed(2)} (Margem: ${costInfo.margem}%)`}
-                              >
-                                <span className="text-[8px] text-zinc-500 font-normal uppercase">Lucro:</span>
-                                <span className="font-bold">R$ {costInfo.lucro.toFixed(2)}</span>
-                              </div>
-                            )}
-
-                            {/* Badge de Acréscimo ou Diminuição ajustado hoje no lucro do dia */}
-                            {(() => {
-                              const ajustes = getSaleAdjustments(sale);
-                              if (ajustes.length === 0) return null;
-                              const now = new Date();
-                              const todayAdjustments = getSaleAdjustmentsForDate(sale, now);
-                              if (todayAdjustments.length > 0) {
-                                const todayLucroInc = todayAdjustments.reduce((sum, a) => sum + (a.lucroAdicional || 0), 0);
-                                if (Math.abs(todayLucroInc) < 0.005) return null;
-                                const isPositive = todayLucroInc >= 0;
-                                const formattedVal = Math.abs(todayLucroInc).toFixed(2);
-                                return (
-                                  <div 
-                                    className={`mt-1 text-[8.5px] font-mono px-1.5 py-0.5 rounded inline-flex items-center gap-1 shadow-sm border ${
-                                      isPositive
-                                        ? 'bg-emerald-950/80 text-emerald-300 border-emerald-700/60'
-                                        : 'bg-rose-950/80 text-rose-300 border-rose-700/60'
-                                    }`}
-                                    title={todayAdjustments.map(a => `${a.descricao || 'Ajuste'}: ${a.valorAdicional >= 0 ? '+' : ''}R$ ${a.valorAdicional.toFixed(2)} (${a.lucroAdicional >= 0 ? '+' : ''}R$ ${a.lucroAdicional.toFixed(2)} no lucro)`).join('\n')}
-                                  >
-                                    {isPositive ? (
-                                      <Sparkles className="h-2.5 w-2.5 text-emerald-400 shrink-0" />
-                                    ) : (
-                                      <TrendingDown className="h-2.5 w-2.5 text-rose-400 shrink-0" />
-                                    )}
-                                    <span>{isPositive ? '+' : '-'}R$ {formattedVal} lucro hoje</span>
-                                  </div>
-                                );
-                              }
-                              return null;
-                            })()}
-                          </td>
-                          <td className="py-3 text-right pr-3">
-                            <div className="flex flex-col-reverse sm:flex-row gap-1.5 items-end sm:items-center justify-end">
-                              {(() => {
-                                const isAnnotated = sale.pedidoAnotado || annotatedSaleIds.includes(sale.id);
-                                return (
-                                  <button
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      handleSendPedidoAnotado(sale);
-                                    }}
-                                    className={`px-2 py-1 border rounded-md text-[10px] font-bold transition-colors cursor-pointer flex items-center gap-1 shrink-0 ${
-                                      isAnnotated
-                                        ? 'bg-orange-950/20 border-orange-550 text-orange-400 hover:text-orange-300 hover:border-orange-400'
-                                        : 'bg-zinc-950 border-zinc-800 hover:border-emerald-500 text-zinc-300 hover:text-emerald-400'
-                                    }`}
-                                    title={isAnnotated ? "Aviso enviado! Clique novamente para reenviar se desejar" : "Mandar confirmação via WhatsApp"}
-                                  >
-                                    <MessageSquare className={`h-3 w-3 ${isAnnotated ? 'text-orange-500' : 'text-emerald-500'}`} />
-                                    <span>{isAnnotated ? 'Avisado / Anotado' : 'Pedido Anotado'}</span>
-                                  </button>
-                                );
-                              })()}
-                              <button
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  setEditingSale(sale);
-                                }}
-                                className={`px-2 py-1 border rounded-md text-[10px] font-bold transition-colors cursor-pointer flex items-center gap-1 shrink-0 ${
-                                  isAdmin && costInfo.isAvulso && !costInfo.hasExplicitCost
-                                    ? 'bg-amber-950/50 border-amber-500/60 text-amber-300 hover:bg-amber-900/60 hover:text-amber-100 hover:border-amber-400'
-                                    : isAdmin && costInfo.isAvulso
-                                    ? 'bg-purple-950/50 border-purple-700/60 text-purple-300 hover:border-purple-400 hover:text-purple-100'
-                                    : 'bg-zinc-950 border-zinc-805 hover:border-brand-pink text-zinc-300 hover:text-brand-pink'
-                                }`}
-                                title={isAdmin && costInfo.isAvulso ? "Editar pedido e conferir/corrigir preço de custo dos itens avulsos" : "Editar pedido"}
-                              >
-                                <Pencil className="h-3 w-3" />
-                                <span>{isAdmin && costInfo.isAvulso && !costInfo.hasExplicitCost ? 'Editar Custo' : 'Editar'}</span>
-                              </button>
-                              {sale.statusProducao === 'Pronto para Retirada' && sale.avisoProntoSended && (
-                                <button
-                                  type="button"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    const confirmSched = window.confirm(`Deseja agendar a entrega do pedido de ${sale.cliente}?`);
-                                    if (confirmSched) {
-                                      playAppSound('success');
-                                      if (onUpdateSale) {
-                                        onUpdateSale({
-                                          ...sale,
-                                          statusProducao: 'Agendado para Entrega',
-                                          status: 'Pago total',
-                                          valorPago: sale.total,
-                                          valorFaltante: 0
-                                        });
-                                      }
-                                    }
-                                  }}
-                                  className="px-2 py-1 bg-purple-950/45 border border-purple-800 hover:border-purple-400 text-purple-300 hover:text-purple-100 rounded-md text-[10px] font-bold transition-colors cursor-pointer flex items-center gap-1 shrink-0 animate-pulse-slow font-sans"
-                                >
-                                  <span>🚚 Agendar Entrega</span>
-                                </button>
-                              )}
-                              {isAdmin && (
-                                <button
-                                  type="button"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    (document.activeElement as HTMLElement | null)?.blur?.();
-                                    setIsSalesSearchEditable(false);
-                                    setSaleIdToDelete(sale.id);
-                                    setSaleToDeleteObj(sale);
-                                    setSaleDeletePassword('');
-                                    setShowDeleteCode(false);
-                                    setDeleteCodeError(false);
-                                    setIsDeleteInputEditable(false);
-                                    setDeleteFieldNonce((n) => n + 1);
-                                  }}
-                                  className="px-2 py-1 bg-zinc-950 border border-zinc-805 hover:border-red-500 text-zinc-400 hover:text-red-400 rounded-md text-[10px] font-bold transition-colors cursor-pointer flex items-center gap-1 shrink-0 active:scale-95"
-                                  title="Excluir este pedido permanentemente do sistema"
-                                >
-                                  <Trash2 className="h-3 w-3" />
-                                  <span>Excluir</span>
-                                </button>
-                              )}
-                            </div>
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
-
-              {sortedDisplayedSales.length > visibleSalesCount && (
-                <div className="py-3 px-4 flex flex-col sm:flex-row items-center justify-center gap-2 text-[10px] text-zinc-500 font-bold border-t border-zinc-800/45 bg-zinc-950/20 select-none">
-                  <span>Exibindo {visibleSalesCount} de {sortedDisplayedSales.length} vendas</span>
-                  <button
-                    type="button"
-                    onClick={() => setVisibleSalesCount(prev => Math.min(prev + 25, sortedDisplayedSales.length))}
-                    className="px-3 py-1 bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-zinc-200 rounded-lg text-[10px] font-extrabold cursor-pointer transition-colors"
-                  >
-                    Carregar mais (+25)
-                  </button>
-                </div>
-              )}
+            <div className="no-print bg-zinc-900 rounded-2xl border border-zinc-800 border-dashed p-10 text-center text-zinc-500 h-full flex flex-col items-center justify-center min-h-[350px]">
+              <FileText className="h-12 w-12 text-zinc-700 stroke-1 mb-3" />
+              <p className="font-medium text-zinc-400 text-sm">Nenhum recibo ativo</p>
+              <p className="text-xs text-zinc-500 max-w-[230px] mx-auto mt-1">
+                Registre uma venda ou selecione uma compra do histórico para verificar o recibo térmico imprimível.
+              </p>
             </div>
           )}
         </div>
+      )}
+
+      {/* Sales History Log Table — Isolado em componente memoizado (não recarrega ao digitar no formulário e não monta na Tela Limpa) */}
+      {!isCleanOrderMode && (
+        <SalesHistorySection
+          sales={sales}
+          products={products}
+          isAdmin={isAdmin}
+          viewedSaleId={viewedSale?.id || null}
+          annotatedSaleIds={annotatedSaleIds}
+          isDeleteModalOpen={Boolean(saleIdToDelete)}
+          onSelectSaleForReceipt={handleSelectSaleForReceipt}
+          onSendPedidoAnotado={handleSendPedidoAnotado}
+          onEditSale={handleEditSale}
+          onUpdateSale={onUpdateSale}
+          onRequestDeleteSale={handleRequestDeleteSale}
+        />
+      )}
+
+      {/* Modal de Recibo sob demanda na Tela Limpa (montado apenas quando o usuário clica em "Ver / Imprimir Recibo") */}
+      {isCleanOrderMode && showCleanReceiptModal && viewedSale && (
+        <div
+          className="fixed inset-0 z-[65] bg-black/80 backdrop-blur-sm flex items-start justify-center p-4 overflow-y-auto py-8"
+          onClick={() => setShowCleanReceiptModal(false)}
+        >
+          <div
+            className="w-full max-w-md space-y-3"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between bg-zinc-900 border border-zinc-800 rounded-xl px-4 py-2.5 no-print">
+              <span className="text-xs font-bold text-zinc-200 flex items-center gap-1.5">
+                <Printer className="h-4 w-4 text-brand-pink" />
+                <span>Recibo do Pedido</span>
+              </span>
+              <button
+                type="button"
+                onClick={() => setShowCleanReceiptModal(false)}
+                className="px-2.5 py-1 bg-zinc-800 hover:bg-zinc-700 text-zinc-200 rounded-lg text-xs font-bold flex items-center gap-1 cursor-pointer"
+              >
+                <X className="h-3.5 w-3.5" />
+                <span>Fechar</span>
+              </button>
+            </div>
+            <Receipt
+              sale={viewedSale}
+              storeInfo={storeInfo}
+              onUpdateSale={onUpdateSale}
+              products={products}
+              onEdit={() => {
+                setShowCleanReceiptModal(false);
+                setEditingSale(viewedSale);
+              }}
+            />
+          </div>
+        </div>
+      )}
 
       {/* Edit Sale Modal Overlay */}
       <AnimatePresence>

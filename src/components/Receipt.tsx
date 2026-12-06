@@ -38,7 +38,7 @@ interface ReceiptProps {
   products?: any[];
 }
 
-export function Receipt({ sale, storeInfo, onUpdateSale, onEdit, products }: ReceiptProps) {
+export const Receipt = React.memo(function Receipt({ sale, storeInfo, onUpdateSale, onEdit, products }: ReceiptProps) {
   const [whatsAppOpen, setWhatsAppOpen] = useState(false);
   const [showConvertForm, setShowConvertForm] = useState(false);
   const [showEditDocModal, setShowEditDocModal] = useState(false);
@@ -1517,5 +1517,5 @@ Instagram: ${storeInfo.instagram || '@oxentefesteje'}
 
     </motion.div>
   );
-}
+});
 
