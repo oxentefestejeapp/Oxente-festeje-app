@@ -34,7 +34,10 @@ import {
   SlidersHorizontal,
   AlertTriangle,
   Layers,
-  CalendarDays
+  CalendarDays,
+  Copy,
+  ClipboardList,
+  ShoppingCart
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { Sale, StoreInfo, Product, findMatchingProduct, detectProductCategoryGroup } from '../types';
@@ -97,6 +100,10 @@ export function RemindersManager({ sales, products = [], storeInfo, onUpdateSale
   const [selectedSpecificProduct, setSelectedSpecificProduct] = useState<string>('');
   const [weekStatusFilter, setWeekStatusFilter] = useState<'todos' | 'pendentes' | 'prontos' | 'entregues'>('todos');
   const [weekSearchQuery, setWeekSearchQuery] = useState<string>('');
+  const [copiedWeeklyList, setCopiedWeeklyList] = useState<boolean>(false);
+  const [showWeeklyListPreview, setShowWeeklyListPreview] = useState<boolean>(false);
+  const [shoppingListOnlyPending, setShoppingListOnlyPending] = useState<boolean>(true);
+  const [shoppingListIncludeStock, setShoppingListIncludeStock] = useState<boolean>(true);
   const [weeklyCapacityLimit, setWeeklyCapacityLimit] = useState<number>(() => {
     try {
       const saved = localStorage.getItem('oxente_weekly_capacity_limit');
@@ -599,7 +606,8 @@ export function RemindersManager({ sales, products = [], storeInfo, onUpdateSale
           produtoId: item.produtoId || matchedProd?.id || '',
           categoriaGrupo,
           quantidade: isNaN(qtd) ? 1 : qtd,
-          total: item.total || 0
+          total: item.total || 0,
+          corSelecionada: (item.corSelecionada || '').trim()
         };
       });
     }
@@ -613,7 +621,8 @@ export function RemindersManager({ sales, products = [], storeInfo, onUpdateSale
         produtoId: sale.produtoId || matchedProd?.id || '',
         categoriaGrupo,
         quantidade: isNaN(qtd) ? 1 : qtd,
-        total: sale.total || 0
+        total: sale.total || 0,
+        corSelecionada: ((sale as any).corSelecionada || '').trim()
       }
     ];
   };
@@ -817,6 +826,284 @@ export function RemindersManager({ sales, products = [], storeInfo, onUpdateSale
   const weekDeliveredCount = useMemo(() => {
     return periodClosedSales.filter(s => s.statusProducao === 'Entregue').length;
   }, [periodClosedSales]);
+
+  // Helper to ignore non-physical service fee line items in the shopping list
+  const isNonPhysicalServiceItem = (produtoId: string, nome: string) => {
+    const idLower = (produtoId || '').toLowerCase();
+    if (
+      idLower === 'artedesign-service' ||
+      idLower === 'segundaarte-service' ||
+      idLower === 'taxaurgencia-service' ||
+      idLower === 'taxacartao-service'
+    ) {
+      return true;
+    }
+    const norm = normalizeText(nome);
+    return (
+      norm === 'arte do design' ||
+      norm === 'segunda arte' ||
+      norm === 'taxa de urgencia' ||
+      norm === 'taxa do cartao'
+    );
+  };
+
+  // Aggregated shopping/production list for the active weekly view (ready to copy & paste to WhatsApp)
+  const weeklyShoppingListData = useMemo(() => {
+    const qNorm = normalizeText(weekSearchQuery);
+    const words = qNorm ? qNorm.split(/\s+/).filter(Boolean) : [];
+
+    const sourceSales = weeklyFilteredSales.filter(sale => {
+      if (weekStatusFilter === 'todos' && shoppingListOnlyPending) {
+        return sale.statusProducao !== 'Entregue';
+      }
+      return true;
+    });
+
+    interface AggregatedProduct {
+      key: string;
+      name: string;
+      category: string;
+      units: number;
+      orderIds: Set<string>;
+      colors: Map<string, number>;
+      hasFiniteStock: boolean;
+      currentStock: number;
+    }
+
+    const prodMap = new Map<string, AggregatedProduct>();
+    const countedOrderIds = new Set<string>();
+    let totalUnits = 0;
+
+    sourceSales.forEach(sale => {
+      const items = getSaleNormalizedItems(sale);
+      const anyItemMatchedQuery =
+        words.length > 0 &&
+        items.some(x => words.every(w => normalizeText(x.nome).includes(w) || normalizeText(x.categoriaGrupo).includes(w)));
+
+      items.forEach(item => {
+        if (isNonPhysicalServiceItem(item.produtoId, item.nome)) return;
+
+        // Respect active product/category/text filters so the copied list matches what the user filtered
+        const catOk = selectedCategoryFilter === 'Todos' || item.categoriaGrupo === selectedCategoryFilter;
+        const prodOk = !selectedSpecificProduct || normalizeText(item.nome) === selectedSpecificProduct;
+        let textOk = true;
+        if (words.length > 0 && anyItemMatchedQuery) {
+          const itemNorm = normalizeText(item.nome);
+          const catNorm = normalizeText(item.categoriaGrupo);
+          textOk = words.every(w => itemNorm.includes(w) || catNorm.includes(w));
+        }
+
+        if (!catOk || !prodOk || !textOk) return;
+
+        const matchedProd = findMatchingProduct(item.produtoId, item.nome, products);
+        const displayName = matchedProd?.nome || item.nome;
+        const prodKey = normalizeText(displayName);
+        if (!prodKey) return;
+
+        if (!prodMap.has(prodKey)) {
+          prodMap.set(prodKey, {
+            key: prodKey,
+            name: displayName,
+            category: item.categoriaGrupo,
+            units: 0,
+            orderIds: new Set<string>(),
+            colors: new Map<string, number>(),
+            hasFiniteStock: Boolean(matchedProd && !matchedProd.estoqueInfinito),
+            currentStock: matchedProd && !matchedProd.estoqueInfinito ? Number(matchedProd.estoque || 0) : 0
+          });
+        }
+
+        const entry = prodMap.get(prodKey)!;
+        entry.units += item.quantidade;
+        entry.orderIds.add(sale.id);
+        if (item.corSelecionada) {
+          const colorLabel = item.corSelecionada;
+          entry.colors.set(colorLabel, (entry.colors.get(colorLabel) || 0) + item.quantidade);
+        }
+
+        countedOrderIds.add(sale.id);
+        totalUnits += item.quantidade;
+      });
+    });
+
+    // Group products by category
+    const categoryGroupsMap = new Map<
+      string,
+      {
+        category: string;
+        totalUnits: number;
+        items: Array<{
+          key: string;
+          name: string;
+          units: number;
+          ordersCount: number;
+          colors: Array<{ color: string; units: number }>;
+          hasFiniteStock: boolean;
+          currentStock: number;
+          missingToBuy: number;
+        }>;
+      }
+    >();
+
+    prodMap.forEach(entry => {
+      if (!categoryGroupsMap.has(entry.category)) {
+        categoryGroupsMap.set(entry.category, {
+          category: entry.category,
+          totalUnits: 0,
+          items: []
+        });
+      }
+      const group = categoryGroupsMap.get(entry.category)!;
+      group.totalUnits += entry.units;
+      group.items.push({
+        key: entry.key,
+        name: entry.name,
+        units: entry.units,
+        ordersCount: entry.orderIds.size,
+        colors: Array.from(entry.colors.entries())
+          .map(([color, units]) => ({ color, units }))
+          .sort((a, b) => b.units - a.units),
+        hasFiniteStock: entry.hasFiniteStock,
+        currentStock: entry.currentStock,
+        missingToBuy: entry.hasFiniteStock ? Math.max(0, entry.units - entry.currentStock) : 0
+      });
+    });
+
+    const categories = Array.from(categoryGroupsMap.values())
+      .map(g => ({
+        ...g,
+        items: g.items.sort((a, b) => b.units - a.units || a.name.localeCompare(b.name))
+      }))
+      .sort((a, b) => b.totalUnits - a.totalUnits || a.category.localeCompare(b.category));
+
+    return {
+      categories,
+      totalOrders: countedOrderIds.size,
+      totalUnits,
+      totalProductTypes: prodMap.size
+    };
+  }, [
+    weeklyFilteredSales,
+    weekStatusFilter,
+    shoppingListOnlyPending,
+    selectedCategoryFilter,
+    selectedSpecificProduct,
+    weekSearchQuery,
+    products
+  ]);
+
+  const weeklyShoppingListText = useMemo(() => {
+    const periodLabel = selectedWeekDay
+      ? `${formatLocalDate(selectedWeekDay)} (${activePeriodBounds.label})`
+      : activePeriodBounds.label;
+
+    const statusDescription =
+      weekStatusFilter === 'pendentes'
+        ? 'A Produzir / Agendados'
+        : weekStatusFilter === 'prontos'
+          ? 'Prontos p/ Retirada'
+          : weekStatusFilter === 'entregues'
+            ? 'Já Entregues'
+            : shoppingListOnlyPending
+              ? 'Pendentes (sem já entregues)'
+              : 'Todos os pedidos fechados';
+
+    const extraFilters: string[] = [];
+    if (selectedCategoryFilter !== 'Todos') extraFilters.push(`Categoria: ${selectedCategoryFilter}`);
+    if (selectedSpecificProduct) {
+      const sp = specificProductsBreakdown.find(p => p.key === selectedSpecificProduct);
+      if (sp) extraFilters.push(`Produto: ${sp.name}`);
+    }
+    if (weekSearchQuery.trim()) extraFilters.push(`Busca: "${weekSearchQuery.trim()}"`);
+
+    const lines: string[] = [
+      '🛒 *LISTA DE PRODUÇÃO / COMPRAS*',
+      `📅 *Período:* ${periodLabel}`,
+      `📌 *Escopo:* ${statusDescription}${extraFilters.length > 0 ? ` • ${extraFilters.join(' • ')}` : ''}`,
+      `📦 *Resumo:* ${weeklyShoppingListData.totalOrders} ${weeklyShoppingListData.totalOrders === 1 ? 'pedido' : 'pedidos'} • ${weeklyShoppingListData.totalUnits.toLocaleString('pt-BR')} un. • ${weeklyShoppingListData.totalProductTypes} ${weeklyShoppingListData.totalProductTypes === 1 ? 'produto' : 'produtos'}`,
+      '━━━━━━━━━━━━━━━━━━'
+    ];
+
+    if (weeklyShoppingListData.categories.length === 0) {
+      lines.push('', 'Nenhum produto encontrado para o período/filtro selecionado.');
+      return lines.join('\n');
+    }
+
+    weeklyShoppingListData.categories.forEach(group => {
+      lines.push('');
+      lines.push(`🔹 *${group.category.toUpperCase()} (${group.totalUnits.toLocaleString('pt-BR')} un.)*`);
+      group.items.forEach(item => {
+        const pedLabel = item.ordersCount === 1 ? '1 ped.' : `${item.ordersCount} ped.`;
+        lines.push(`• *${item.units.toLocaleString('pt-BR')} un.* — ${item.name} (${pedLabel})`);
+        if (item.colors.length > 0) {
+          const colorsSummary = item.colors.map(c => `${c.color}: ${c.units}`).join(' | ');
+          lines.push(`   ↳ Cores: ${colorsSummary}`);
+        }
+        if (shoppingListIncludeStock && item.hasFiniteStock) {
+          if (item.missingToBuy > 0) {
+            lines.push(`   ↳ Estoque: ${item.currentStock} un. | *Comprar: ${item.missingToBuy} un.*`);
+          } else {
+            lines.push(`   ↳ Estoque: ${item.currentStock} un. (Suficiente ✓)`);
+          }
+        }
+      });
+    });
+
+    lines.push(
+      '',
+      '━━━━━━━━━━━━━━━━━━',
+      `✅ *TOTAL GERAL:* ${weeklyShoppingListData.totalUnits.toLocaleString('pt-BR')} unidades (${weeklyShoppingListData.totalProductTypes} ${weeklyShoppingListData.totalProductTypes === 1 ? 'tipo de produto' : 'tipos de produto'})`
+    );
+
+    return lines.join('\n');
+  }, [
+    weeklyShoppingListData,
+    selectedWeekDay,
+    activePeriodBounds.label,
+    weekStatusFilter,
+    shoppingListOnlyPending,
+    selectedCategoryFilter,
+    selectedSpecificProduct,
+    specificProductsBreakdown,
+    weekSearchQuery,
+    shoppingListIncludeStock
+  ]);
+
+  const handleCopyWeeklyList = async () => {
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(weeklyShoppingListText);
+      } else {
+        const ta = document.createElement('textarea');
+        ta.value = weeklyShoppingListText;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.focus();
+        ta.select();
+        document.execCommand('copy');
+        document.body.removeChild(ta);
+      }
+      playAppSound('success');
+      setCopiedWeeklyList(true);
+      setTimeout(() => setCopiedWeeklyList(false), 2800);
+    } catch {
+      const ta = document.createElement('textarea');
+      ta.value = weeklyShoppingListText;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.focus();
+      ta.select();
+      try {
+        document.execCommand('copy');
+        playAppSound('success');
+        setCopiedWeeklyList(true);
+        setTimeout(() => setCopiedWeeklyList(false), 2800);
+      } catch {}
+      document.body.removeChild(ta);
+    }
+  };
 
   const getWeekdayPt = (dateStr?: string) => {
     if (!dateStr) return '';
@@ -2535,23 +2822,40 @@ export function RemindersManager({ sales, products = [], storeInfo, onUpdateSale
                 </p>
               </div>
 
-              {(selectedCategoryFilter !== 'Todos' || selectedSpecificProduct || weekSearchQuery || selectedWeekDay || weekStatusFilter !== 'todos') && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    playAppSound('click');
-                    setSelectedCategoryFilter('Todos');
-                    setSelectedSpecificProduct('');
-                    setWeekSearchQuery('');
-                    setSelectedWeekDay(null);
-                    setWeekStatusFilter('todos');
-                  }}
-                  className="px-3 py-1.5 bg-zinc-950 hover:bg-zinc-800 border border-zinc-700 text-zinc-300 rounded-lg text-[10.5px] font-bold flex items-center gap-1.5 cursor-pointer self-start sm:self-auto"
-                >
-                  <RotateCcw className="h-3 w-3" />
-                  <span>Limpar Filtros</span>
-                </button>
-              )}
+              <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto">
+                {weeklyShoppingListData.totalUnits > 0 && (
+                  <button
+                    type="button"
+                    onClick={handleCopyWeeklyList}
+                    className={`px-3 py-1.5 rounded-lg text-[10.5px] font-black flex items-center gap-1.5 transition-all cursor-pointer border ${
+                      copiedWeeklyList
+                        ? 'bg-emerald-500 text-black border-emerald-400 shadow-sm'
+                        : 'bg-emerald-500/15 hover:bg-emerald-500/25 border-emerald-500/40 text-emerald-300'
+                    }`}
+                  >
+                    {copiedWeeklyList ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                    <span>{copiedWeeklyList ? 'Lista Copiada!' : 'Copiar Lista p/ Zap'}</span>
+                  </button>
+                )}
+
+                {(selectedCategoryFilter !== 'Todos' || selectedSpecificProduct || weekSearchQuery || selectedWeekDay || weekStatusFilter !== 'todos') && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      playAppSound('click');
+                      setSelectedCategoryFilter('Todos');
+                      setSelectedSpecificProduct('');
+                      setWeekSearchQuery('');
+                      setSelectedWeekDay(null);
+                      setWeekStatusFilter('todos');
+                    }}
+                    className="px-3 py-1.5 bg-zinc-950 hover:bg-zinc-800 border border-zinc-700 text-zinc-300 rounded-lg text-[10.5px] font-bold flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <RotateCcw className="h-3 w-3" />
+                    <span>Limpar Filtros</span>
+                  </button>
+                )}
+              </div>
             </div>
 
             {/* Category Cards */}
@@ -2691,6 +2995,185 @@ export function RemindersManager({ sales, products = [], storeInfo, onUpdateSale
                   {selectedSpecificProduct ? ` • Produto selecionado` : ''}
                   {weekSearchQuery ? ` • Busca: "${weekSearchQuery}"` : ''}
                 </span>
+              </div>
+            )}
+          </div>
+
+          {/* Lista Completa de Compras & Produção p/ WhatsApp */}
+          <div className="bg-emerald-950/20 border border-emerald-500/30 rounded-2xl p-4 sm:p-5 space-y-3.5">
+            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+              <div className="space-y-1">
+                <h3 className="text-sm font-black text-emerald-300 uppercase tracking-wide flex items-center gap-2">
+                  <ShoppingCart className="h-4 w-4 text-emerald-400 shrink-0" />
+                  <span>Lista de Compras &amp; Produção p/ WhatsApp</span>
+                  <span className="text-[10px] font-mono bg-emerald-500/20 text-emerald-200 border border-emerald-500/30 px-2 py-0.5 rounded-md">
+                    {weeklyShoppingListData.totalProductTypes} {weeklyShoppingListData.totalProductTypes === 1 ? 'produto' : 'produtos'} • {weeklyShoppingListData.totalUnits.toLocaleString('pt-BR')} un.
+                  </span>
+                </h3>
+                <p className="text-[11px] text-zinc-400">
+                  Soma automática de todos os produtos da semana (com cores e comparativo de estoque) pronta para copiar e colar no seu WhatsApp na hora de comprar.
+                </p>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  disabled={weeklyShoppingListData.totalUnits === 0}
+                  onClick={handleCopyWeeklyList}
+                  className={`px-4 py-2 rounded-xl text-xs font-black flex items-center gap-2 transition-all cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
+                    copiedWeeklyList
+                      ? 'bg-emerald-400 text-black shadow-lg shadow-emerald-500/20'
+                      : 'bg-emerald-500 hover:bg-emerald-400 text-black shadow-md shadow-emerald-950/50'
+                  }`}
+                >
+                  {copiedWeeklyList ? <Check className="h-4 w-4" /> : <Copy className="h-4 w-4" />}
+                  <span>{copiedWeeklyList ? 'Copiado p/ Zap! ✓' : 'Copiar Lista p/ Zap'}</span>
+                </button>
+
+                {weeklyShoppingListData.totalUnits > 0 && (
+                  <a
+                    href={`https://api.whatsapp.com/send?text=${encodeURIComponent(weeklyShoppingListText)}`}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    onClick={() => playAppSound('click')}
+                    className="px-3.5 py-2 rounded-xl text-xs font-black bg-zinc-950 hover:bg-emerald-950/60 border border-emerald-500/40 text-emerald-300 flex items-center gap-1.5 transition-all"
+                  >
+                    <Send className="h-3.5 w-3.5" />
+                    <span>Enviar no WhatsApp</span>
+                  </a>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    playAppSound('click');
+                    setShowWeeklyListPreview(prev => !prev);
+                  }}
+                  className="px-3 py-2 rounded-xl text-xs font-bold bg-zinc-950/80 hover:bg-zinc-900 border border-zinc-700 text-zinc-200 flex items-center gap-1.5 transition-all cursor-pointer"
+                >
+                  <ClipboardList className="h-3.5 w-3.5 text-zinc-400" />
+                  <span>{showWeeklyListPreview ? 'Ocultar Lista' : 'Ver Lista'}</span>
+                </button>
+              </div>
+            </div>
+
+            {/* Opções rápidas da lista */}
+            <div className="flex flex-wrap items-center gap-x-5 gap-y-2 pt-1 border-t border-emerald-500/15 text-[11px] text-zinc-300">
+              {weekStatusFilter === 'todos' && (
+                <label className="flex items-center gap-2 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={shoppingListOnlyPending}
+                    onChange={(e) => {
+                      playAppSound('click');
+                      setShoppingListOnlyPending(e.target.checked);
+                    }}
+                    className="rounded border-zinc-700 bg-zinc-950 text-emerald-500 focus:ring-emerald-500/40 cursor-pointer"
+                  />
+                  <span>Somente pendentes <span className="text-zinc-500">(ignorar pedidos já entregues)</span></span>
+                </label>
+              )}
+
+              <label className="flex items-center gap-2 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={shoppingListIncludeStock}
+                  onChange={(e) => {
+                    playAppSound('click');
+                    setShoppingListIncludeStock(e.target.checked);
+                  }}
+                  className="rounded border-zinc-700 bg-zinc-950 text-emerald-500 focus:ring-emerald-500/40 cursor-pointer"
+                />
+                <span>Mostrar estoque atual e quanto falta comprar</span>
+              </label>
+            </div>
+
+            {/* Preview visual + texto pronto para WhatsApp */}
+            {showWeeklyListPreview && (
+              <div className="grid grid-cols-1 lg:grid-cols-12 gap-3 pt-1">
+                {/* Visual grouped summary */}
+                <div className="lg:col-span-7 bg-zinc-950/80 border border-zinc-800 rounded-xl p-3.5 space-y-3 max-h-80 overflow-y-auto">
+                  <div className="flex items-center justify-between border-b border-zinc-800/80 pb-2">
+                    <span className="text-[10px] font-black uppercase tracking-wider text-emerald-400">
+                      Resumo Somado por Produto ({weeklyShoppingListData.totalProductTypes})
+                    </span>
+                    <span className="text-[10px] font-mono text-zinc-400">
+                      {weeklyShoppingListData.totalUnits.toLocaleString('pt-BR')} un. no total
+                    </span>
+                  </div>
+
+                  {weeklyShoppingListData.categories.length === 0 ? (
+                    <p className="text-xs text-zinc-500 py-4 text-center">
+                      Nenhum produto pendente encontrado para este período/filtro.
+                    </p>
+                  ) : (
+                    <div className="space-y-3">
+                      {weeklyShoppingListData.categories.map(group => (
+                        <div key={group.category} className="space-y-1.5">
+                          <div className="flex items-center justify-between text-[10px] font-black uppercase tracking-wider text-sky-400">
+                            <span>{group.category}</span>
+                            <span className="font-mono text-zinc-400">{group.totalUnits.toLocaleString('pt-BR')} un.</span>
+                          </div>
+                          <div className="space-y-1">
+                            {group.items.map(item => (
+                              <div
+                                key={item.key}
+                                className="bg-zinc-900/70 border border-zinc-800/80 rounded-lg px-3 py-2 flex flex-col sm:flex-row sm:items-center justify-between gap-1.5"
+                              >
+                                <div className="min-w-0">
+                                  <div className="text-xs font-bold text-zinc-100 truncate">{item.name}</div>
+                                  {item.colors.length > 0 && (
+                                    <div className="text-[10px] text-zinc-400 mt-0.5">
+                                      Cores: {item.colors.map(c => `${c.color} (${c.units})`).join(' • ')}
+                                    </div>
+                                  )}
+                                </div>
+                                <div className="flex items-center gap-2 shrink-0">
+                                  <span className="text-xs font-mono font-black text-emerald-300 bg-emerald-500/10 border border-emerald-500/25 px-2 py-0.5 rounded">
+                                    {item.units.toLocaleString('pt-BR')} un.
+                                  </span>
+                                  {shoppingListIncludeStock && item.hasFiniteStock && (
+                                    <span
+                                      className={`text-[10px] font-mono font-bold px-2 py-0.5 rounded border ${
+                                        item.missingToBuy > 0
+                                          ? 'bg-amber-500/15 text-amber-300 border-amber-500/35'
+                                          : 'bg-zinc-900 text-zinc-400 border-zinc-700'
+                                      }`}
+                                    >
+                                      {item.missingToBuy > 0
+                                        ? `Est: ${item.currentStock} • Comprar ${item.missingToBuy}`
+                                        : `Est: ${item.currentStock} ✓`}
+                                    </span>
+                                  )}
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                {/* Raw WhatsApp copy box */}
+                <div className="lg:col-span-5 bg-zinc-950 border border-zinc-800 rounded-xl p-3.5 flex flex-col justify-between space-y-2.5 max-h-80">
+                  <div className="flex items-center justify-between border-b border-zinc-800/80 pb-2">
+                    <span className="text-[10px] font-black uppercase tracking-wider text-zinc-400">
+                      Prévia do Texto p/ WhatsApp
+                    </span>
+                    <button
+                      type="button"
+                      onClick={handleCopyWeeklyList}
+                      className="text-[10px] font-black text-emerald-400 hover:text-emerald-300 flex items-center gap-1 cursor-pointer"
+                    >
+                      {copiedWeeklyList ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
+                      <span>{copiedWeeklyList ? 'Copiado!' : 'Copiar'}</span>
+                    </button>
+                  </div>
+                  <pre className="text-[11px] font-mono text-zinc-300 whitespace-pre-wrap break-words overflow-y-auto flex-1 leading-relaxed">
+                    {weeklyShoppingListText}
+                  </pre>
+                </div>
               </div>
             )}
           </div>
