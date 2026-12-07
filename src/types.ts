@@ -50,6 +50,8 @@ export interface SaleItem {
   corSelecionada?: string; // Optional track color chosen for this item
   custoUn?: number; // Historical unit cost snapshot
   isAvulso?: boolean;
+  comprado?: boolean; // Marca se o insumo/produto deste item já foi comprado
+  compradoEm?: string; // Data e hora ISO em que foi marcado como comprado
 }
 
 export interface SaleProfitAdjustment {

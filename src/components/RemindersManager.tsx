@@ -37,7 +37,9 @@ import {
   CalendarDays,
   Copy,
   ClipboardList,
-  ShoppingCart
+  ShoppingCart,
+  ChevronDown,
+  ChevronUp
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { Sale, StoreInfo, Product, findMatchingProduct, detectProductCategoryGroup } from '../types';
@@ -104,8 +106,11 @@ export function RemindersManager({ sales, products = [], storeInfo, onUpdateSale
   const [showWeeklyListPreview, setShowWeeklyListPreview] = useState<boolean>(false);
   const [shoppingListOnlyPending, setShoppingListOnlyPending] = useState<boolean>(true);
   const [shoppingListIgnoreAddons, setShoppingListIgnoreAddons] = useState<boolean>(true);
+  const [shoppingListOnlyUnpurchased, setShoppingListOnlyUnpurchased] = useState<boolean>(true);
   const [shoppingListIncludeStock, setShoppingListIncludeStock] = useState<boolean>(true);
   const [excludedShoppingKeys, setExcludedShoppingKeys] = useState<string[]>([]);
+  const [expandedShoppingProductKey, setExpandedShoppingProductKey] = useState<string | null>(null);
+  const [weekPurchaseFilter, setWeekPurchaseFilter] = useState<'todos' | 'falta_comprar' | 'comprados'>('todos');
   const [weeklyCapacityLimit, setWeeklyCapacityLimit] = useState<number>(() => {
     try {
       const saved = localStorage.getItem('oxente_weekly_capacity_limit');
@@ -598,18 +603,21 @@ export function RemindersManager({ sales, products = [], storeInfo, onUpdateSale
   // Helper to extract normalized items with categoryGroup for any sale
   const getSaleNormalizedItems = (sale: Sale) => {
     if (sale.itens && sale.itens.length > 0) {
-      return sale.itens.map(item => {
+      return sale.itens.map((item, idx) => {
         const nome = item.produtoNome || item.nome || sale.produtoNome || 'Produto';
         const matchedProd = findMatchingProduct(item.produtoId, nome, products);
         const categoriaGrupo = detectProductCategoryGroup(nome, matchedProd?.categoria);
         const qtd = Number((item as any).quantity || item.quantidade || 1);
         return {
+          itemIndex: idx,
           nome,
           produtoId: item.produtoId || matchedProd?.id || '',
           categoriaGrupo,
           quantidade: isNaN(qtd) ? 1 : qtd,
           total: item.total || 0,
-          corSelecionada: (item.corSelecionada || '').trim()
+          corSelecionada: (item.corSelecionada || '').trim(),
+          comprado: Boolean(item.comprado),
+          compradoEm: item.compradoEm || ''
         };
       });
     }
@@ -619,12 +627,15 @@ export function RemindersManager({ sales, products = [], storeInfo, onUpdateSale
     const qtd = Number(sale.quantidade || 1);
     return [
       {
+        itemIndex: 0,
         nome,
         produtoId: sale.produtoId || matchedProd?.id || '',
         categoriaGrupo,
         quantidade: isNaN(qtd) ? 1 : qtd,
         total: sale.total || 0,
-        corSelecionada: ((sale as any).corSelecionada || '').trim()
+        corSelecionada: ((sale as any).corSelecionada || '').trim(),
+        comprado: false,
+        compradoEm: ''
       }
     ];
   };
@@ -871,6 +882,136 @@ export function RemindersManager({ sales, products = [], storeInfo, onUpdateSale
     return false;
   };
 
+  // Toggle "comprado" status on a single item of a specific order (persists inside sale.itens JSONB)
+  const handleToggleSaleItemPurchased = (sale: Sale, itemIndex: number) => {
+    const nowIso = new Date().toISOString();
+    let updatedItens: NonNullable<Sale['itens']>;
+    let nextPurchased = true;
+
+    if (sale.itens && sale.itens.length > 0) {
+      updatedItens = sale.itens.map((it, idx) => {
+        if (idx !== itemIndex) return it;
+        nextPurchased = !Boolean(it.comprado);
+        return {
+          ...it,
+          comprado: nextPurchased,
+          compradoEm: nextPurchased ? nowIso : undefined
+        };
+      });
+    } else {
+      nextPurchased = true;
+      updatedItens = [
+        {
+          id: sale.produtoId || 'item-0',
+          produtoId: sale.produtoId,
+          produtoNome: sale.produtoNome,
+          precoUn: sale.precoUn,
+          quantidade: sale.quantidade,
+          total: sale.total,
+          corSelecionada: (sale as any).corSelecionada,
+          comprado: true,
+          compradoEm: nowIso
+        }
+      ];
+    }
+
+    playAppSound(nextPurchased ? 'success' : 'click');
+    onUpdateSale({
+      ...sale,
+      itens: updatedItens
+    });
+  };
+
+  // Mark/unmark all physical items of a specific order as purchased
+  const handleToggleAllSaleItemsPurchased = (sale: Sale, markAsPurchased: boolean) => {
+    const nowIso = new Date().toISOString();
+    let updatedItens: NonNullable<Sale['itens']>;
+
+    if (sale.itens && sale.itens.length > 0) {
+      updatedItens = sale.itens.map(it => {
+        const nome = it.produtoNome || it.nome || sale.produtoNome || 'Produto';
+        const matchedProd = findMatchingProduct(it.produtoId, nome, products);
+        if (isNonPhysicalServiceItem(it.produtoId, nome)) return it;
+        if (shoppingListIgnoreAddons && isAdditionalProductItem(nome, matchedProd)) return it;
+        return {
+          ...it,
+          comprado: markAsPurchased,
+          compradoEm: markAsPurchased ? nowIso : undefined
+        };
+      });
+    } else {
+      updatedItens = [
+        {
+          id: sale.produtoId || 'item-0',
+          produtoId: sale.produtoId,
+          produtoNome: sale.produtoNome,
+          precoUn: sale.precoUn,
+          quantidade: sale.quantidade,
+          total: sale.total,
+          corSelecionada: (sale as any).corSelecionada,
+          comprado: markAsPurchased,
+          compradoEm: markAsPurchased ? nowIso : undefined
+        }
+      ];
+    }
+
+    playAppSound(markAsPurchased ? 'success' : 'click');
+    onUpdateSale({
+      ...sale,
+      itens: updatedItens
+    });
+  };
+
+  // Compute purchase completion stats for a single order (ignoring service fees and optionally adicionais)
+  const getSalePurchaseStats = (sale: Sale) => {
+    const items = getSaleNormalizedItems(sale);
+    const physicalItems = items.filter(it => {
+      if (isNonPhysicalServiceItem(it.produtoId, it.nome)) return false;
+      const matchedProd = findMatchingProduct(it.produtoId, it.nome, products);
+      if (shoppingListIgnoreAddons && isAdditionalProductItem(it.nome, matchedProd)) return false;
+      return true;
+    });
+    const totalPhysical = physicalItems.length;
+    const purchasedCount = physicalItems.filter(it => it.comprado).length;
+    const unpurchasedCount = totalPhysical - purchasedCount;
+    return {
+      totalPhysical,
+      purchasedCount,
+      unpurchasedCount,
+      isFullyPurchased: totalPhysical > 0 && unpurchasedCount === 0,
+      isPartiallyPurchased: purchasedCount > 0 && unpurchasedCount > 0
+    };
+  };
+
+  // Weekly orders further filtered by purchase status pill
+  const { weeklyOrdersByPurchaseFilter, weekUnpurchasedOrdersCount, weekPurchasedOrdersCount } = useMemo(() => {
+    let unpurchasedCount = 0;
+    let purchasedCount = 0;
+
+    weeklyFilteredSales.forEach(sale => {
+      const stats = getSalePurchaseStats(sale);
+      if (stats.isFullyPurchased) {
+        purchasedCount += 1;
+      } else if (stats.unpurchasedCount > 0) {
+        unpurchasedCount += 1;
+      }
+    });
+
+    const filtered = weeklyFilteredSales.filter(sale => {
+      if (weekPurchaseFilter === 'todos') return true;
+      const stats = getSalePurchaseStats(sale);
+      if (weekPurchaseFilter === 'falta_comprar') return stats.unpurchasedCount > 0;
+      if (weekPurchaseFilter === 'comprados') return stats.isFullyPurchased;
+      return true;
+    });
+
+    return {
+      weeklyOrdersByPurchaseFilter: filtered,
+      weekUnpurchasedOrdersCount: unpurchasedCount,
+      weekPurchasedOrdersCount: purchasedCount
+    };
+  }, [weeklyFilteredSales, weekPurchaseFilter, shoppingListIgnoreAddons, products]);
+
   // Aggregated shopping/production list for the active weekly view (ready to copy & paste to WhatsApp)
   const weeklyShoppingListData = useMemo(() => {
     const qNorm = normalizeText(weekSearchQuery);
@@ -884,21 +1025,39 @@ export function RemindersManager({ sales, products = [], storeInfo, onUpdateSale
       return true;
     });
 
+    interface OrderEntry {
+      sale: Sale;
+      itemIndex: number;
+      orderNumber: string;
+      clientName: string;
+      dataRetirada: string;
+      quantidade: number;
+      corSelecionada: string;
+      comprado: boolean;
+    }
+
     interface AggregatedProduct {
       key: string;
       name: string;
       category: string;
-      units: number;
-      orderIds: Set<string>;
-      colors: Map<string, number>;
+      unitsAll: number;
+      purchasedUnits: number;
+      unpurchasedUnits: number;
+      orderIdsAll: Set<string>;
+      orderIdsUnpurchased: Set<string>;
+      colorsAll: Map<string, number>;
+      colorsUnpurchased: Map<string, number>;
       hasFiniteStock: boolean;
       currentStock: number;
+      orderEntries: OrderEntry[];
     }
 
     const prodMap = new Map<string, AggregatedProduct>();
     const allCountedOrderIds = new Set<string>();
     const selectedOrderIds = new Set<string>();
     let totalUnitsAll = 0;
+    let totalPurchasedUnitsAll = 0;
+    let totalUnpurchasedUnitsAll = 0;
     let selectedUnitsTotal = 0;
 
     sourceSales.forEach(sale => {
@@ -934,21 +1093,49 @@ export function RemindersManager({ sales, products = [], storeInfo, onUpdateSale
             key: prodKey,
             name: displayName,
             category: item.categoriaGrupo,
-            units: 0,
-            orderIds: new Set<string>(),
-            colors: new Map<string, number>(),
+            unitsAll: 0,
+            purchasedUnits: 0,
+            unpurchasedUnits: 0,
+            orderIdsAll: new Set<string>(),
+            orderIdsUnpurchased: new Set<string>(),
+            colorsAll: new Map<string, number>(),
+            colorsUnpurchased: new Map<string, number>(),
             hasFiniteStock: Boolean(matchedProd && !matchedProd.estoqueInfinito),
-            currentStock: matchedProd && !matchedProd.estoqueInfinito ? Number(matchedProd.estoque || 0) : 0
+            currentStock: matchedProd && !matchedProd.estoqueInfinito ? Number(matchedProd.estoque || 0) : 0,
+            orderEntries: []
           });
         }
 
         const entry = prodMap.get(prodKey)!;
-        entry.units += item.quantidade;
-        entry.orderIds.add(sale.id);
+        entry.unitsAll += item.quantidade;
+        entry.orderIdsAll.add(sale.id);
+        if (item.comprado) {
+          entry.purchasedUnits += item.quantidade;
+          totalPurchasedUnitsAll += item.quantidade;
+        } else {
+          entry.unpurchasedUnits += item.quantidade;
+          entry.orderIdsUnpurchased.add(sale.id);
+          totalUnpurchasedUnitsAll += item.quantidade;
+        }
+
         if (item.corSelecionada) {
           const colorLabel = item.corSelecionada;
-          entry.colors.set(colorLabel, (entry.colors.get(colorLabel) || 0) + item.quantidade);
+          entry.colorsAll.set(colorLabel, (entry.colorsAll.get(colorLabel) || 0) + item.quantidade);
+          if (!item.comprado) {
+            entry.colorsUnpurchased.set(colorLabel, (entry.colorsUnpurchased.get(colorLabel) || 0) + item.quantidade);
+          }
         }
+
+        entry.orderEntries.push({
+          sale,
+          itemIndex: item.itemIndex,
+          orderNumber: sale.numeroPedido || sale.id.substring(0, 5).toUpperCase(),
+          clientName: sale.cliente || 'Cliente',
+          dataRetirada: sale.dataRetirada || '',
+          quantidade: item.quantidade,
+          corSelecionada: item.corSelecionada,
+          comprado: item.comprado
+        });
 
         allCountedOrderIds.add(sale.id);
         totalUnitsAll += item.quantidade;
@@ -966,12 +1153,20 @@ export function RemindersManager({ sales, products = [], storeInfo, onUpdateSale
           key: string;
           name: string;
           units: number;
+          unitsAll: number;
+          purchasedUnits: number;
+          unpurchasedUnits: number;
           ordersCount: number;
+          totalOrdersCount: number;
+          purchasedOrdersCount: number;
           colors: Array<{ color: string; units: number }>;
           hasFiniteStock: boolean;
           currentStock: number;
           missingToBuy: number;
           isSelected: boolean;
+          isFullyPurchased: boolean;
+          isEffectivelyIncluded: boolean;
+          orderEntries: OrderEntry[];
         }>;
       }
     >();
@@ -980,10 +1175,16 @@ export function RemindersManager({ sales, products = [], storeInfo, onUpdateSale
 
     prodMap.forEach(entry => {
       const isSelected = !excludedSet.has(entry.key);
-      if (isSelected) {
+      const activeUnits = shoppingListOnlyUnpurchased ? entry.unpurchasedUnits : entry.unitsAll;
+      const activeOrderIds = shoppingListOnlyUnpurchased ? entry.orderIdsUnpurchased : entry.orderIdsAll;
+      const activeColorsMap = shoppingListOnlyUnpurchased ? entry.colorsUnpurchased : entry.colorsAll;
+      const isFullyPurchased = entry.unpurchasedUnits === 0 && entry.unitsAll > 0;
+      const isEffectivelyIncluded = isSelected && activeUnits > 0;
+
+      if (isEffectivelyIncluded) {
         selectedProductTypesCount += 1;
-        selectedUnitsTotal += entry.units;
-        entry.orderIds.forEach(id => selectedOrderIds.add(id));
+        selectedUnitsTotal += activeUnits;
+        activeOrderIds.forEach(id => selectedOrderIds.add(id));
       }
 
       if (!categoryGroupsMap.has(entry.category)) {
@@ -995,42 +1196,62 @@ export function RemindersManager({ sales, products = [], storeInfo, onUpdateSale
         });
       }
       const group = categoryGroupsMap.get(entry.category)!;
-      group.totalUnits += entry.units;
-      if (isSelected) {
-        group.selectedUnits += entry.units;
+      group.totalUnits += entry.unitsAll;
+      if (isEffectivelyIncluded) {
+        group.selectedUnits += activeUnits;
       }
+
+      const sortedEntries = [...entry.orderEntries].sort((a, b) => {
+        if (a.comprado !== b.comprado) return a.comprado ? 1 : -1;
+        return a.dataRetirada.localeCompare(b.dataRetirada);
+      });
+
+      const purchasedEntriesCount = sortedEntries.filter(e => e.comprado).length;
+
       group.items.push({
         key: entry.key,
         name: entry.name,
-        units: entry.units,
-        ordersCount: entry.orderIds.size,
-        colors: Array.from(entry.colors.entries())
+        units: activeUnits,
+        unitsAll: entry.unitsAll,
+        purchasedUnits: entry.purchasedUnits,
+        unpurchasedUnits: entry.unpurchasedUnits,
+        ordersCount: activeOrderIds.size,
+        totalOrdersCount: entry.orderEntries.length,
+        purchasedOrdersCount: purchasedEntriesCount,
+        colors: Array.from(activeColorsMap.entries())
           .map(([color, units]) => ({ color, units }))
           .sort((a, b) => b.units - a.units),
         hasFiniteStock: entry.hasFiniteStock,
         currentStock: entry.currentStock,
-        missingToBuy: entry.hasFiniteStock ? Math.max(0, entry.units - entry.currentStock) : 0,
-        isSelected
+        missingToBuy: entry.hasFiniteStock ? Math.max(0, activeUnits - entry.currentStock) : 0,
+        isSelected,
+        isFullyPurchased,
+        isEffectivelyIncluded,
+        orderEntries: sortedEntries
       });
     });
 
     const categories = Array.from(categoryGroupsMap.values())
       .map(g => ({
         ...g,
-        items: g.items.sort((a, b) => b.units - a.units || a.name.localeCompare(b.name))
+        items: g.items.sort((a, b) => {
+          if (a.isFullyPurchased !== b.isFullyPurchased) return a.isFullyPurchased ? 1 : -1;
+          return b.units - a.units || b.unitsAll - a.unitsAll || a.name.localeCompare(b.name);
+        })
       }))
-      .sort((a, b) => b.totalUnits - a.totalUnits || a.category.localeCompare(b.category));
+      .sort((a, b) => b.selectedUnits - a.selectedUnits || b.totalUnits - a.totalUnits || a.category.localeCompare(b.category));
 
     const selectedCategories = categories
       .map(g => ({
         category: g.category,
         totalUnits: g.selectedUnits,
-        items: g.items.filter(it => it.isSelected)
+        items: g.items.filter(it => it.isEffectivelyIncluded)
       }))
       .filter(g => g.items.length > 0)
       .sort((a, b) => b.totalUnits - a.totalUnits || a.category.localeCompare(b.category));
 
     const allKeys = Array.from(prodMap.keys());
+    const manuallyExcludedCount = allKeys.filter(k => excludedSet.has(k)).length;
 
     return {
       categories,
@@ -1040,15 +1261,18 @@ export function RemindersManager({ sales, products = [], storeInfo, onUpdateSale
       totalOrdersAll: allCountedOrderIds.size,
       totalUnits: selectedUnitsTotal,
       totalUnitsAll,
+      totalPurchasedUnitsAll,
+      totalUnpurchasedUnitsAll,
       totalProductTypes: selectedProductTypesCount,
       totalProductTypesAll: prodMap.size,
-      excludedCount: prodMap.size - selectedProductTypesCount
+      excludedCount: manuallyExcludedCount
     };
   }, [
     weeklyFilteredSales,
     weekStatusFilter,
     shoppingListOnlyPending,
     shoppingListIgnoreAddons,
+    shoppingListOnlyUnpurchased,
     excludedShoppingKeys,
     selectedCategoryFilter,
     selectedSpecificProduct,
@@ -1091,6 +1315,7 @@ export function RemindersManager({ sales, products = [], storeInfo, onUpdateSale
               : 'Todos os pedidos fechados';
 
     const extraFilters: string[] = [];
+    if (shoppingListOnlyUnpurchased) extraFilters.push('Apenas falta comprar');
     if (selectedCategoryFilter !== 'Todos') extraFilters.push(`Categoria: ${selectedCategoryFilter}`);
     if (selectedSpecificProduct) {
       const sp = specificProductsBreakdown.find(p => p.key === selectedSpecificProduct);
@@ -1109,9 +1334,11 @@ export function RemindersManager({ sales, products = [], storeInfo, onUpdateSale
     if (weeklyShoppingListData.selectedCategories.length === 0) {
       lines.push(
         '',
-        weeklyShoppingListData.totalProductTypesAll > 0
-          ? 'Todos os produtos estão desmarcados. Marque ao menos um produto para gerar a lista.'
-          : 'Nenhum produto encontrado para o período/filtro selecionado.'
+        weeklyShoppingListData.totalProductTypesAll > 0 && weeklyShoppingListData.totalUnpurchasedUnitsAll === 0 && shoppingListOnlyUnpurchased
+          ? '🎉 Todos os produtos deste período já foram marcados como comprados!'
+          : weeklyShoppingListData.totalProductTypesAll > 0
+            ? 'Todos os produtos estão desmarcados. Marque ao menos um produto para gerar a lista.'
+            : 'Nenhum produto encontrado para o período/filtro selecionado.'
       );
       return lines.join('\n');
     }
@@ -1149,6 +1376,7 @@ export function RemindersManager({ sales, products = [], storeInfo, onUpdateSale
     activePeriodBounds.label,
     weekStatusFilter,
     shoppingListOnlyPending,
+    shoppingListOnlyUnpurchased,
     selectedCategoryFilter,
     selectedSpecificProduct,
     specificProductsBreakdown,
@@ -3094,11 +3322,13 @@ export function RemindersManager({ sales, products = [], storeInfo, onUpdateSale
                   <ShoppingCart className="h-4 w-4 text-emerald-400 shrink-0" />
                   <span>Lista de Compras &amp; Produção p/ WhatsApp</span>
                   <span className="text-[10px] font-mono bg-emerald-500/20 text-emerald-200 border border-emerald-500/30 px-2 py-0.5 rounded-md">
-                    {weeklyShoppingListData.excludedCount > 0
-                      ? `${weeklyShoppingListData.totalProductTypes} de ${weeklyShoppingListData.totalProductTypesAll} produtos`
-                      : `${weeklyShoppingListData.totalProductTypes} ${weeklyShoppingListData.totalProductTypes === 1 ? 'produto' : 'produtos'}`}{' '}
-                    • {weeklyShoppingListData.totalUnits.toLocaleString('pt-BR')} un.
+                    {weeklyShoppingListData.totalProductTypes} {weeklyShoppingListData.totalProductTypes === 1 ? 'produto' : 'produtos'} • {weeklyShoppingListData.totalUnits.toLocaleString('pt-BR')} un. {shoppingListOnlyUnpurchased ? 'faltam comprar' : 'no total'}
                   </span>
+                  {weeklyShoppingListData.totalPurchasedUnitsAll > 0 && (
+                    <span className="text-[10px] font-mono bg-sky-500/15 text-sky-300 border border-sky-500/30 px-2 py-0.5 rounded-md">
+                      ✓ {weeklyShoppingListData.totalPurchasedUnitsAll.toLocaleString('pt-BR')} un. já compradas
+                    </span>
+                  )}
                   {weeklyShoppingListData.excludedCount > 0 && (
                     <span className="text-[10px] font-mono bg-amber-500/15 text-amber-300 border border-amber-500/30 px-2 py-0.5 rounded-md">
                       {weeklyShoppingListData.excludedCount} {weeklyShoppingListData.excludedCount === 1 ? 'desmarcado' : 'desmarcados'}
@@ -3106,7 +3336,7 @@ export function RemindersManager({ sales, products = [], storeInfo, onUpdateSale
                   )}
                 </h3>
                 <p className="text-[11px] text-zinc-400">
-                  Soma automática dos produtos da semana (ignorando adicionais como degradê) — clique em <strong className="text-zinc-200">Ver / Editar Lista</strong> para marcar ou desmarcar qualquer item antes de copiar.
+                  Clique em <strong className="text-zinc-200">Ver / Editar Lista</strong> para abrir os pedidos de cada produto e marcar individualmente o que já foi comprado — o que já estiver comprado sai automaticamente do que falta comprar.
                 </p>
               </div>
 
@@ -3172,6 +3402,19 @@ export function RemindersManager({ sales, products = [], storeInfo, onUpdateSale
               <label className="flex items-center gap-2 cursor-pointer select-none">
                 <input
                   type="checkbox"
+                  checked={shoppingListOnlyUnpurchased}
+                  onChange={(e) => {
+                    playAppSound('click');
+                    setShoppingListOnlyUnpurchased(e.target.checked);
+                  }}
+                  className="rounded border-zinc-700 bg-zinc-950 text-emerald-500 focus:ring-emerald-500/40 cursor-pointer"
+                />
+                <span>Ocultar já comprados <span className="text-zinc-500">(mostrar só o que falta)</span></span>
+              </label>
+
+              <label className="flex items-center gap-2 cursor-pointer select-none">
+                <input
+                  type="checkbox"
                   checked={shoppingListIgnoreAddons}
                   onChange={(e) => {
                     playAppSound('click');
@@ -3196,14 +3439,14 @@ export function RemindersManager({ sales, products = [], storeInfo, onUpdateSale
               </label>
             </div>
 
-            {/* Preview visual editável (marcar/desmarcar) + texto pronto para WhatsApp */}
+            {/* Preview visual editável (marcar/desmarcar + controle por pedido) + texto pronto para WhatsApp */}
             {showWeeklyListPreview && (
               <div className="grid grid-cols-1 lg:grid-cols-12 gap-3 pt-1">
-                {/* Visual grouped summary with interactive checkboxes */}
-                <div className="lg:col-span-7 bg-zinc-950/80 border border-zinc-800 rounded-xl p-3.5 space-y-3 max-h-96 overflow-y-auto">
+                {/* Visual grouped summary with interactive checkboxes + per-order purchase drawer */}
+                <div className="lg:col-span-7 bg-zinc-950/80 border border-zinc-800 rounded-xl p-3.5 space-y-3 max-h-[28rem] overflow-y-auto">
                   <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800/80 pb-2">
                     <span className="text-[10px] font-black uppercase tracking-wider text-emerald-400">
-                      Marque os produtos para entrar na lista ({weeklyShoppingListData.totalProductTypes}/{weeklyShoppingListData.totalProductTypesAll})
+                      Produtos da Semana — Clique em &quot;Pedidos&quot; p/ marcar compras ({weeklyShoppingListData.totalProductTypes}/{weeklyShoppingListData.totalProductTypesAll})
                     </span>
                     <div className="flex items-center gap-2">
                       {weeklyShoppingListData.excludedCount > 0 && (
@@ -3244,66 +3487,183 @@ export function RemindersManager({ sales, products = [], storeInfo, onUpdateSale
                               )}
                             </span>
                           </div>
-                          <div className="space-y-1">
-                            {group.items.map(item => (
-                              <label
-                                key={item.key}
-                                className={`rounded-lg px-3 py-2 flex flex-col sm:flex-row sm:items-center justify-between gap-2 border transition-all cursor-pointer select-none ${
-                                  item.isSelected
-                                    ? 'bg-zinc-900/75 border-zinc-800/90 hover:border-emerald-500/40'
-                                    : 'bg-zinc-950/60 border-zinc-900 opacity-50 hover:opacity-75'
-                                }`}
-                              >
-                                <div className="flex items-start gap-2.5 min-w-0">
-                                  <input
-                                    type="checkbox"
-                                    checked={item.isSelected}
-                                    onChange={() => toggleShoppingProductKey(item.key)}
-                                    className="mt-0.5 rounded border-zinc-600 bg-zinc-950 text-emerald-500 focus:ring-emerald-500/40 cursor-pointer shrink-0"
-                                  />
-                                  <div className="min-w-0">
-                                    <div
-                                      className={`text-xs font-bold truncate ${
-                                        item.isSelected ? 'text-zinc-100' : 'text-zinc-500 line-through'
-                                      }`}
-                                    >
-                                      {item.name}
-                                    </div>
-                                    {item.colors.length > 0 && (
-                                      <div className="text-[10px] text-zinc-400 mt-0.5">
-                                        Cores: {item.colors.map(c => `${c.color} (${c.units})`).join(' • ')}
+                          <div className="space-y-1.5">
+                            {group.items.map(item => {
+                              const isExpanded = expandedShoppingProductKey === item.key;
+                              return (
+                                <div
+                                  key={item.key}
+                                  className={`rounded-lg border transition-all ${
+                                    item.isFullyPurchased && shoppingListOnlyUnpurchased
+                                      ? 'bg-emerald-950/15 border-emerald-900/40 opacity-75'
+                                      : item.isSelected
+                                        ? 'bg-zinc-900/75 border-zinc-800/90 hover:border-emerald-500/40'
+                                        : 'bg-zinc-950/60 border-zinc-900 opacity-50 hover:opacity-75'
+                                  }`}
+                                >
+                                  <div className="px-3 py-2 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                                    <label className="flex items-start gap-2.5 min-w-0 flex-1 cursor-pointer select-none">
+                                      <input
+                                        type="checkbox"
+                                        checked={item.isSelected}
+                                        onChange={() => toggleShoppingProductKey(item.key)}
+                                        className="mt-0.5 rounded border-zinc-600 bg-zinc-950 text-emerald-500 focus:ring-emerald-500/40 cursor-pointer shrink-0"
+                                      />
+                                      <div className="min-w-0">
+                                        <div
+                                          className={`text-xs font-bold truncate ${
+                                            !item.isSelected || (item.isFullyPurchased && shoppingListOnlyUnpurchased)
+                                              ? 'text-zinc-400 line-through'
+                                              : 'text-zinc-100'
+                                          }`}
+                                        >
+                                          {item.name}
+                                        </div>
+                                        {item.colors.length > 0 && (
+                                          <div className="text-[10px] text-zinc-400 mt-0.5">
+                                            Cores: {item.colors.map(c => `${c.color} (${c.units})`).join(' • ')}
+                                          </div>
+                                        )}
                                       </div>
-                                    )}
+                                    </label>
+
+                                    <div className="flex flex-wrap items-center gap-1.5 shrink-0 pl-6 sm:pl-0">
+                                      {item.isFullyPurchased ? (
+                                        <span className="text-[10px] font-mono font-black px-2 py-0.5 rounded border bg-emerald-500/20 text-emerald-300 border-emerald-500/40">
+                                          ✓ Tudo comprado ({item.unitsAll} un.)
+                                        </span>
+                                      ) : (
+                                        <>
+                                          <span
+                                            className={`text-xs font-mono font-black px-2 py-0.5 rounded border ${
+                                              item.isSelected
+                                                ? 'text-emerald-300 bg-emerald-500/10 border-emerald-500/25'
+                                                : 'text-zinc-500 bg-zinc-900 border-zinc-800'
+                                            }`}
+                                          >
+                                            {item.purchasedUnits > 0 && shoppingListOnlyUnpurchased
+                                              ? `Falta ${item.units.toLocaleString('pt-BR')} un.`
+                                              : `${item.units.toLocaleString('pt-BR')} un.`}
+                                          </span>
+                                          {item.purchasedUnits > 0 && (
+                                            <span className="text-[10px] font-mono font-bold px-1.5 py-0.5 rounded border bg-sky-500/10 text-sky-300 border-sky-500/25">
+                                              ✓ {item.purchasedUnits} compr.
+                                            </span>
+                                          )}
+                                        </>
+                                      )}
+
+                                      {shoppingListIncludeStock && item.hasFiniteStock && !item.isFullyPurchased && (
+                                        <span
+                                          className={`text-[10px] font-mono font-bold px-2 py-0.5 rounded border ${
+                                            !item.isSelected
+                                              ? 'bg-zinc-900 text-zinc-600 border-zinc-800'
+                                              : item.missingToBuy > 0
+                                                ? 'bg-amber-500/15 text-amber-300 border-amber-500/35'
+                                                : 'bg-zinc-900 text-zinc-400 border-zinc-700'
+                                          }`}
+                                        >
+                                          {item.missingToBuy > 0
+                                            ? `Est: ${item.currentStock} • Comprar ${item.missingToBuy}`
+                                            : `Est: ${item.currentStock} ✓`}
+                                        </span>
+                                      )}
+
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          playAppSound('click');
+                                          setExpandedShoppingProductKey(prev => (prev === item.key ? null : item.key));
+                                        }}
+                                        className={`text-[10px] font-bold px-2 py-0.5 rounded border flex items-center gap-1 cursor-pointer transition-colors ${
+                                          isExpanded
+                                            ? 'bg-sky-500/20 text-sky-200 border-sky-500/40'
+                                            : 'bg-zinc-950 hover:bg-zinc-800 text-zinc-300 border-zinc-700'
+                                        }`}
+                                      >
+                                        <span>
+                                          Pedidos ({item.purchasedOrdersCount}/{item.totalOrdersCount})
+                                        </span>
+                                        {isExpanded ? (
+                                          <ChevronUp className="h-3 w-3" />
+                                        ) : (
+                                          <ChevronDown className="h-3 w-3" />
+                                        )}
+                                      </button>
+                                    </div>
                                   </div>
-                                </div>
-                                <div className="flex items-center gap-2 shrink-0 pl-6 sm:pl-0">
-                                  <span
-                                    className={`text-xs font-mono font-black px-2 py-0.5 rounded border ${
-                                      item.isSelected
-                                        ? 'text-emerald-300 bg-emerald-500/10 border-emerald-500/25'
-                                        : 'text-zinc-500 bg-zinc-900 border-zinc-800'
-                                    }`}
-                                  >
-                                    {item.units.toLocaleString('pt-BR')} un.
-                                  </span>
-                                  {shoppingListIncludeStock && item.hasFiniteStock && (
-                                    <span
-                                      className={`text-[10px] font-mono font-bold px-2 py-0.5 rounded border ${
-                                        !item.isSelected
-                                          ? 'bg-zinc-900 text-zinc-600 border-zinc-800'
-                                          : item.missingToBuy > 0
-                                            ? 'bg-amber-500/15 text-amber-300 border-amber-500/35'
-                                            : 'bg-zinc-900 text-zinc-400 border-zinc-700'
-                                      }`}
-                                    >
-                                      {item.missingToBuy > 0
-                                        ? `Est: ${item.currentStock} • Comprar ${item.missingToBuy}`
-                                        : `Est: ${item.currentStock} ✓`}
-                                    </span>
+
+                                  {/* Expandable per-order list to mark/unmark purchase individually */}
+                                  {isExpanded && (
+                                    <div className="border-t border-zinc-800/80 bg-black/35 px-3 py-2 space-y-1.5 rounded-b-lg">
+                                      <div className="text-[9.5px] font-bold uppercase tracking-wider text-zinc-500">
+                                        Marque em cada pedido o que já foi comprado:
+                                      </div>
+                                      {item.orderEntries.map(entry => (
+                                        <div
+                                          key={`${entry.sale.id}-${entry.itemIndex}`}
+                                          className={`flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg border text-[11px] transition-all ${
+                                            entry.comprado
+                                              ? 'bg-emerald-950/20 border-emerald-500/30 text-zinc-400'
+                                              : 'bg-zinc-900/80 border-zinc-800 text-zinc-200'
+                                          }`}
+                                        >
+                                          <div className="min-w-0 flex-1">
+                                            <div className="flex items-center gap-1.5 flex-wrap">
+                                              <span className="font-mono text-[10px] font-bold text-zinc-400">
+                                                #{entry.orderNumber}
+                                              </span>
+                                              <span
+                                                className={`font-bold truncate ${
+                                                  entry.comprado ? 'line-through text-zinc-500' : 'text-zinc-100'
+                                                }`}
+                                              >
+                                                {entry.clientName}
+                                              </span>
+                                              {entry.dataRetirada && (
+                                                <span className="text-[9.5px] font-mono text-sky-400/90">
+                                                  • {formatLocalDate(entry.dataRetirada)}
+                                                </span>
+                                              )}
+                                            </div>
+                                            <div className="text-[10px] text-zinc-400 flex items-center gap-1.5 mt-0.5">
+                                              <span className="font-mono font-bold text-emerald-300">
+                                                {entry.quantidade} un.
+                                              </span>
+                                              {entry.corSelecionada && (
+                                                <span className="text-zinc-400">• Cor: {entry.corSelecionada}</span>
+                                              )}
+                                            </div>
+                                          </div>
+
+                                          <button
+                                            type="button"
+                                            onClick={() => handleToggleSaleItemPurchased(entry.sale, entry.itemIndex)}
+                                            className={`px-2.5 py-1 rounded-md text-[10px] font-black flex items-center gap-1 shrink-0 cursor-pointer border transition-all ${
+                                              entry.comprado
+                                                ? 'bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300 border-emerald-500/40'
+                                                : 'bg-amber-500/15 hover:bg-emerald-500/25 text-amber-300 hover:text-emerald-200 border-amber-500/35 hover:border-emerald-500/40'
+                                            }`}
+                                          >
+                                            {entry.comprado ? (
+                                              <>
+                                                <Check className="h-3 w-3" />
+                                                <span>Comprado</span>
+                                              </>
+                                            ) : (
+                                              <>
+                                                <ShoppingCart className="h-3 w-3" />
+                                                <span>Marcar comprado</span>
+                                              </>
+                                            )}
+                                          </button>
+                                        </div>
+                                      ))}
+                                    </div>
                                   )}
                                 </div>
-                              </label>
-                            ))}
+                              );
+                            })}
                           </div>
                         </div>
                       ))}
@@ -3312,7 +3672,7 @@ export function RemindersManager({ sales, products = [], storeInfo, onUpdateSale
                 </div>
 
                 {/* Raw WhatsApp copy box */}
-                <div className="lg:col-span-5 bg-zinc-950 border border-zinc-800 rounded-xl p-3.5 flex flex-col justify-between space-y-2.5 max-h-96">
+                <div className="lg:col-span-5 bg-zinc-950 border border-zinc-800 rounded-xl p-3.5 flex flex-col justify-between space-y-2.5 max-h-[28rem]">
                   <div className="flex items-center justify-between border-b border-zinc-800/80 pb-2">
                     <span className="text-[10px] font-black uppercase tracking-wider text-zinc-400">
                       Prévia do Texto p/ WhatsApp
@@ -3337,16 +3697,58 @@ export function RemindersManager({ sales, products = [], storeInfo, onUpdateSale
 
           {/* List of Matching Orders for the Selected Week */}
           <div className="space-y-3">
-            <div className="flex items-center justify-between px-1">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 px-1">
               <h4 className="text-xs font-black uppercase tracking-wider text-zinc-300">
-                Pedidos Agendados na Semana ({weeklyFilteredSales.length})
+                Pedidos Agendados na Semana ({weeklyOrdersByPurchaseFilter.length})
               </h4>
-              <span className="text-[10px] text-zinc-500 font-mono">
-                Ordenados pela data de retirada/entrega
-              </span>
+
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    playAppSound('click');
+                    setWeekPurchaseFilter('todos');
+                  }}
+                  className={`px-2.5 py-1 rounded-lg text-[10px] font-bold border transition-all cursor-pointer ${
+                    weekPurchaseFilter === 'todos'
+                      ? 'bg-zinc-100 text-black border-zinc-100'
+                      : 'bg-zinc-950 text-zinc-400 border-zinc-800 hover:border-zinc-700'
+                  }`}
+                >
+                  Todos ({weeklyFilteredSales.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    playAppSound('click');
+                    setWeekPurchaseFilter('falta_comprar');
+                  }}
+                  className={`px-2.5 py-1 rounded-lg text-[10px] font-bold border transition-all cursor-pointer ${
+                    weekPurchaseFilter === 'falta_comprar'
+                      ? 'bg-amber-500 text-black border-amber-400'
+                      : 'bg-zinc-950 text-amber-400 border-amber-500/30 hover:border-amber-500/60'
+                  }`}
+                >
+                  Falta comprar ({weekUnpurchasedOrdersCount})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    playAppSound('click');
+                    setWeekPurchaseFilter('comprados');
+                  }}
+                  className={`px-2.5 py-1 rounded-lg text-[10px] font-bold border transition-all cursor-pointer ${
+                    weekPurchaseFilter === 'comprados'
+                      ? 'bg-emerald-500 text-black border-emerald-400'
+                      : 'bg-zinc-950 text-emerald-400 border-emerald-500/30 hover:border-emerald-500/60'
+                  }`}
+                >
+                  ✓ Já comprados ({weekPurchasedOrdersCount})
+                </button>
+              </div>
             </div>
 
-            {weeklyFilteredSales.length === 0 ? (
+            {weeklyOrdersByPurchaseFilter.length === 0 ? (
               <div className="py-14 text-center bg-zinc-950/30 border border-dashed border-zinc-850 rounded-2xl flex flex-col items-center justify-center space-y-2.5">
                 <CalendarDays className="h-8 w-8 text-zinc-600" />
                 <div>
@@ -3358,8 +3760,9 @@ export function RemindersManager({ sales, products = [], storeInfo, onUpdateSale
               </div>
             ) : (
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                {weeklyFilteredSales.map((sale) => {
+                {weeklyOrdersByPurchaseFilter.map((sale) => {
                   const normItems = getSaleNormalizedItems(sale);
+                  const purchaseStats = getSalePurchaseStats(sale);
                   const isDelivered = sale.statusProducao === 'Entregue';
                   const isReady = sale.statusProducao === 'Pronto para Retirada';
                   const qNorm = normalizeText(weekSearchQuery);
@@ -3372,7 +3775,9 @@ export function RemindersManager({ sales, products = [], storeInfo, onUpdateSale
                           ? 'bg-zinc-950/40 border-zinc-900 opacity-75'
                           : isReady
                             ? 'bg-emerald-950/10 border-emerald-500/30 hover:border-emerald-500/50'
-                            : 'bg-zinc-900/60 border-zinc-800 hover:border-zinc-700'
+                            : purchaseStats.isFullyPurchased
+                              ? 'bg-emerald-950/10 border-emerald-500/25 hover:border-emerald-500/45'
+                              : 'bg-zinc-900/60 border-zinc-800 hover:border-zinc-700'
                       }`}
                     >
                       {/* Top row: Date badge + Order number + Status */}
@@ -3391,15 +3796,34 @@ export function RemindersManager({ sales, products = [], storeInfo, onUpdateSale
                           </span>
                         </div>
 
-                        <span className={`text-[9.5px] font-bold px-2 py-0.5 rounded border ${
-                          (!sale.statusProducao || sale.statusProducao === 'Agendado') ? 'bg-blue-900/15 text-blue-400 border-blue-900/30' :
-                          sale.statusProducao === 'Em Produção' ? 'bg-amber-900/15 text-amber-400 border-amber-900/30' :
-                          sale.statusProducao === 'Pronto para Retirada' ? 'bg-emerald-500/15 text-emerald-400 border-emerald-500/30' :
-                          sale.statusProducao === 'Agendado para Entrega' ? 'bg-purple-900/15 text-purple-400 border-purple-900/30' :
-                          'bg-emerald-950/30 text-emerald-500 border-emerald-900/30'
-                        }`}>
-                          {sale.statusProducao || 'Agendado'}
-                        </span>
+                        <div className="flex items-center gap-1.5">
+                          {purchaseStats.totalPhysical > 0 && (
+                            <span
+                              className={`text-[9.5px] font-bold px-2 py-0.5 rounded border ${
+                                purchaseStats.isFullyPurchased
+                                  ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35'
+                                  : purchaseStats.isPartiallyPurchased
+                                    ? 'bg-sky-500/15 text-sky-300 border-sky-500/35'
+                                    : 'bg-amber-500/10 text-amber-300 border-amber-500/30'
+                              }`}
+                            >
+                              {purchaseStats.isFullyPurchased
+                                ? '✓ Compra OK'
+                                : purchaseStats.isPartiallyPurchased
+                                  ? `Compra ${purchaseStats.purchasedCount}/${purchaseStats.totalPhysical}`
+                                  : 'Falta comprar'}
+                            </span>
+                          )}
+                          <span className={`text-[9.5px] font-bold px-2 py-0.5 rounded border ${
+                            (!sale.statusProducao || sale.statusProducao === 'Agendado') ? 'bg-blue-900/15 text-blue-400 border-blue-900/30' :
+                            sale.statusProducao === 'Em Produção' ? 'bg-amber-900/15 text-amber-400 border-amber-900/30' :
+                            sale.statusProducao === 'Pronto para Retirada' ? 'bg-emerald-500/15 text-emerald-400 border-emerald-500/30' :
+                            sale.statusProducao === 'Agendado para Entrega' ? 'bg-purple-900/15 text-purple-400 border-purple-900/30' :
+                            'bg-emerald-950/30 text-emerald-500 border-emerald-900/30'
+                          }`}>
+                            {sale.statusProducao || 'Agendado'}
+                          </span>
+                        </div>
                       </div>
 
                       {/* Customer info */}
@@ -3430,9 +3854,14 @@ export function RemindersManager({ sales, products = [], storeInfo, onUpdateSale
                         </div>
                       </div>
 
-                      {/* Items list highlighting matching products/categories */}
-                      <div className="bg-black/35 border border-zinc-850 rounded-xl p-2.5 space-y-1">
+                      {/* Items list highlighting matching products/categories + individual Comprado toggle */}
+                      <div className="bg-black/35 border border-zinc-850 rounded-xl p-2.5 space-y-1.5">
                         {normItems.map((it, idx) => {
+                          const matchedProd = findMatchingProduct(it.produtoId, it.nome, products);
+                          const isPurchasableItem =
+                            !isNonPhysicalServiceItem(it.produtoId, it.nome) &&
+                            !(shoppingListIgnoreAddons && isAdditionalProductItem(it.nome, matchedProd));
+
                           const isHighlighted =
                             (selectedCategoryFilter !== 'Todos' && it.categoriaGrupo === selectedCategoryFilter) ||
                             (selectedSpecificProduct && normalizeText(it.nome) === selectedSpecificProduct) ||
@@ -3441,35 +3870,90 @@ export function RemindersManager({ sales, products = [], storeInfo, onUpdateSale
                           return (
                             <div
                               key={idx}
-                              className={`flex items-center justify-between text-[11px] px-1.5 py-0.5 rounded ${
-                                isHighlighted ? 'bg-sky-500/15 text-sky-200 font-bold border border-sky-500/25' : 'text-zinc-300'
+                              className={`flex items-center justify-between gap-2 text-[11px] px-2 py-1 rounded-lg ${
+                                isHighlighted
+                                  ? 'bg-sky-500/15 text-sky-200 font-bold border border-sky-500/25'
+                                  : it.comprado && isPurchasableItem
+                                    ? 'bg-emerald-950/20 text-zinc-400 border border-emerald-500/20'
+                                    : 'text-zinc-300'
                               }`}
                             >
-                              <span className="truncate pr-2">
-                                • {it.nome}{' '}
+                              <span className={`truncate pr-1 ${it.comprado && isPurchasableItem ? 'line-through text-zinc-500' : ''}`}>
+                                • {it.nome}
+                                {it.corSelecionada ? ` (${it.corSelecionada})` : ''}{' '}
                                 <span className="text-[9.5px] text-zinc-500 font-normal">({it.categoriaGrupo})</span>
                               </span>
-                              <span className="font-mono font-bold text-[10.5px] shrink-0">
-                                {it.quantidade}x
-                              </span>
+
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                <span className="font-mono font-bold text-[10.5px]">
+                                  {it.quantidade}x
+                                </span>
+                                {isPurchasableItem && (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleToggleSaleItemPurchased(sale, it.itemIndex)}
+                                    title={it.comprado ? 'Clique para desmarcar compra' : 'Clique para marcar este item como comprado'}
+                                    className={`px-2 py-0.5 rounded text-[9.5px] font-black flex items-center gap-1 border transition-all cursor-pointer ${
+                                      it.comprado
+                                        ? 'bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300 border-emerald-500/40'
+                                        : 'bg-zinc-900 hover:bg-emerald-500/20 text-zinc-400 hover:text-emerald-300 border-zinc-700 hover:border-emerald-500/40'
+                                    }`}
+                                  >
+                                    {it.comprado ? (
+                                      <>
+                                        <Check className="h-2.5 w-2.5" />
+                                        <span>Comprado</span>
+                                      </>
+                                    ) : (
+                                      <span>Comprar</span>
+                                    )}
+                                  </button>
+                                )}
+                              </div>
                             </div>
                           );
                         })}
                       </div>
 
                       {/* Quick Actions */}
-                      <div className="flex items-center justify-between gap-2 pt-1">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            playAppSound('click');
-                            setSelectedSaleForReceipt(sale);
-                          }}
-                          className="px-2.5 py-1.5 bg-purple-950/40 hover:bg-purple-900/50 text-purple-300 border border-purple-800/40 rounded-lg text-[10.5px] font-bold flex items-center gap-1 cursor-pointer transition-colors"
-                        >
-                          <Eye className="h-3.5 w-3.5" />
-                          <span>Ver Recibo</span>
-                        </button>
+                      <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              playAppSound('click');
+                              setSelectedSaleForReceipt(sale);
+                            }}
+                            className="px-2.5 py-1.5 bg-purple-950/40 hover:bg-purple-900/50 text-purple-300 border border-purple-800/40 rounded-lg text-[10.5px] font-bold flex items-center gap-1 cursor-pointer transition-colors"
+                          >
+                            <Eye className="h-3.5 w-3.5" />
+                            <span>Ver Recibo</span>
+                          </button>
+
+                          {purchaseStats.totalPhysical > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => handleToggleAllSaleItemsPurchased(sale, !purchaseStats.isFullyPurchased)}
+                              className={`px-2.5 py-1.5 rounded-lg text-[10.5px] font-bold flex items-center gap-1 border cursor-pointer transition-all ${
+                                purchaseStats.isFullyPurchased
+                                  ? 'bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300 border-emerald-500/40'
+                                  : 'bg-zinc-950 hover:bg-emerald-500/15 text-zinc-300 hover:text-emerald-300 border-zinc-700 hover:border-emerald-500/40'
+                              }`}
+                            >
+                              {purchaseStats.isFullyPurchased ? (
+                                <>
+                                  <Check className="h-3.5 w-3.5" />
+                                  <span>Tudo Comprado</span>
+                                </>
+                              ) : (
+                                <>
+                                  <ShoppingCart className="h-3.5 w-3.5" />
+                                  <span>Marcar Comprado</span>
+                                </>
+                              )}
+                            </button>
+                          )}
+                        </div>
 
                         {!isDelivered && (
                           <button
