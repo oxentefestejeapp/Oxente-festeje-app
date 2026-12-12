@@ -1175,7 +1175,9 @@ export default function App() {
             (sale.statusProducao !== localSale.statusProducao) ||
             (sale.turnoEntrega !== localSale.turnoEntrega) ||
             (sale.dataRetirada !== localSale.dataRetirada) ||
-            (sale.status !== localSale.status)
+            (sale.status !== localSale.status) ||
+            (sale.avisoProntoSended !== localSale.avisoProntoSended) ||
+            (sale.dataAvisoAtraso !== localSale.dataAvisoAtraso)
           );
 
           if (!isMyEdit && isManualEditSaved && !isStatusOrScheduleChangeOnly && isAdminRef.current) {
@@ -1483,7 +1485,9 @@ export default function App() {
                   (s.statusProducao !== localSale.statusProducao) ||
                   (s.turnoEntrega !== localSale.turnoEntrega) ||
                   (s.dataRetirada !== localSale.dataRetirada) ||
-                  (s.status !== localSale.status)
+                  (s.status !== localSale.status) ||
+                  (s.avisoProntoSended !== localSale.avisoProntoSended) ||
+                  (s.dataAvisoAtraso !== localSale.dataAvisoAtraso)
                 );
                 
                 return isManualEditSaved && !isStatusOrScheduleChangeOnly;
@@ -2317,7 +2321,14 @@ export default function App() {
         } else if (oldSale && oldSale.statusProducao !== 'Pronto para Retirada' && stampedSale.statusProducao === 'Pronto para Retirada') {
           // Pedido pronto para retirada no balcão
           dispatchOrderPushNotification(stampedSale, 'order_ready').catch(() => {});
-        } else if (oldSale && (stampedSale.foiAlterado || oldSale.total !== stampedSale.total || oldSale.formaPagamento !== stampedSale.formaPagamento)) {
+        } else if (
+          oldSale &&
+          stampedSale.avisoProntoSended === oldSale.avisoProntoSended &&
+          stampedSale.dataAvisoAtraso === oldSale.dataAvisoAtraso &&
+          ((stampedSale.editadoEm && stampedSale.editadoEm !== oldSale.editadoEm) ||
+            oldSale.total !== stampedSale.total ||
+            oldSale.formaPagamento !== stampedSale.formaPagamento)
+        ) {
           // Pedido alterado/editado
           dispatchOrderPushNotification(stampedSale, 'order_edited').catch(() => {});
         }

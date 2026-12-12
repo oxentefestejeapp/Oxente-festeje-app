@@ -125,9 +125,7 @@ Sábados de 8:30h às 12h
       telefoneCliente: phone.trim() || undefined,
       numeroPedido: orderNumber.trim() || undefined,
       avisoProntoSended: messageType === 'ready' ? true : sale.avisoProntoSended,
-      ...(messageType === 'delayed' ? { dataAvisoAtraso: todayStr } : {}),
-      foiAlterado: true,
-      editadoEm: new Date().toISOString()
+      ...(messageType === 'delayed' ? { dataAvisoAtraso: todayStr } : {})
     };
 
     if (onUpdateSale) {
@@ -153,9 +151,7 @@ Sábados de 8:30h às 12h
     const updatedSale: Sale = {
       ...sale,
       avisoProntoSended: false,
-      statusProducao: sale.statusProducao === 'Pronto para Retirada' ? 'Em Produção' : sale.statusProducao,
-      foiAlterado: true,
-      editadoEm: new Date().toISOString()
+      statusProducao: sale.statusProducao === 'Pronto para Retirada' ? 'Em Produção' : sale.statusProducao
     };
     if (onUpdateSale) {
       onUpdateSale(updatedSale);

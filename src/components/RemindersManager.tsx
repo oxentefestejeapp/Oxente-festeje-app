@@ -681,9 +681,7 @@ export function RemindersManager({ sales, products = [], storeInfo, onUpdateSale
     const updatedSale: Sale = {
       ...sale,
       avisoProntoSended: false,
-      statusProducao: sale.statusProducao === 'Pronto para Retirada' ? 'Em Produção' : sale.statusProducao,
-      foiAlterado: true,
-      editadoEm: new Date().toISOString()
+      statusProducao: sale.statusProducao === 'Pronto para Retirada' ? 'Em Produção' : sale.statusProducao
     };
     onUpdateSale(updatedSale);
   };
