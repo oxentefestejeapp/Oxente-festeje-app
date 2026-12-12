@@ -81,6 +81,33 @@ export function RemindersManager({ sales, products = [], storeInfo, onUpdateSale
   const [searchQuery, setSearchQuery] = useState('');
   const [readyId, setReadyId] = useState<string | null>(null);
   const [schedulingSaleId, setSchedulingSaleId] = useState<string | null>(null);
+
+  // Date/Week filter for Lembretes do Dia (allows notifying a specific day/week without old orders mixing in)
+  const [reminderDateMode, setReminderDateMode] = useState<'hoje_atrasados' | 'somente_hoje' | 'semana' | 'data_especifica' | 'periodo'>('hoje_atrasados');
+  const [reminderWeekOffset, setReminderWeekOffset] = useState<number>(0);
+  const [reminderWeekDayFilter, setReminderWeekDayFilter] = useState<string | null>(null);
+  const [reminderSpecificDate, setReminderSpecificDate] = useState<string>(() => {
+    const d = new Date();
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  });
+  const [reminderRangeStart, setReminderRangeStart] = useState<string>(() => {
+    const now = new Date();
+    now.setHours(12, 0, 0, 0);
+    const day = now.getDay();
+    const diff = day === 0 ? -6 : 1 - day;
+    const mon = new Date(now);
+    mon.setDate(now.getDate() + diff);
+    return `${mon.getFullYear()}-${String(mon.getMonth() + 1).padStart(2, '0')}-${String(mon.getDate()).padStart(2, '0')}`;
+  });
+  const [reminderRangeEnd, setReminderRangeEnd] = useState<string>(() => {
+    const now = new Date();
+    now.setHours(12, 0, 0, 0);
+    const day = now.getDay();
+    const diff = day === 0 ? -6 : 1 - day;
+    const sun = new Date(now);
+    sun.setDate(now.getDate() + diff + 6);
+    return `${sun.getFullYear()}-${String(sun.getMonth() + 1).padStart(2, '0')}-${String(sun.getDate()).padStart(2, '0')}`;
+  });
   
   // Subtabs: Lembretes do Dia, Agenda da Semana (disponível para todos), Recorrência e Indicação (Admin)
   const [activeSubTab, setActiveSubTab] = useState<'lembretes' | 'semana' | 'recorrencia' | 'indicacao'>('lembretes');
@@ -350,6 +377,183 @@ export function RemindersManager({ sales, products = [], storeInfo, onUpdateSale
   const todayStr = useMemo(() => getTodayString(), []);
   const tomorrowStr = useMemo(() => getTomorrowString(), []);
 
+  // Turn local format correct for display
+  const formatLocalDate = (dateStr: string) => {
+    try {
+      return new Date(dateStr + 'T12:00:00').toLocaleDateString('pt-BR');
+    } catch {
+      return dateStr;
+    }
+  };
+
+  const formatYmd = (d: Date) => {
+    const year = d.getFullYear();
+    const month = String(d.getMonth() + 1).padStart(2, '0');
+    const day = String(d.getDate()).padStart(2, '0');
+    return `${year}-${month}-${day}`;
+  };
+
+  const getWeekBounds = (offsetWeeks: number) => {
+    const now = new Date();
+    now.setHours(12, 0, 0, 0);
+    const dayOfWeek = now.getDay(); // 0 = Sun, 1 = Mon ... 6 = Sat
+    const diffToMonday = dayOfWeek === 0 ? -6 : 1 - dayOfWeek;
+    const monday = new Date(now);
+    monday.setDate(now.getDate() + diffToMonday + offsetWeeks * 7);
+
+    const sunday = new Date(monday);
+    sunday.setDate(monday.getDate() + 6);
+
+    const shortDays = ['Seg', 'Ter', 'Qua', 'Qui', 'Sex', 'Sáb', 'Dom'];
+    const fullDays = ['Segunda', 'Terça', 'Quarta', 'Quinta', 'Sexta', 'Sábado', 'Domingo'];
+
+    const days = Array.from({ length: 7 }, (_, idx) => {
+      const dt = new Date(monday);
+      dt.setDate(monday.getDate() + idx);
+      const dateStr = formatYmd(dt);
+      return {
+        dateStr,
+        weekdayShort: shortDays[idx],
+        weekdayFull: fullDays[idx],
+        dayMonth: `${String(dt.getDate()).padStart(2, '0')}/${String(dt.getMonth() + 1).padStart(2, '0')}`
+      };
+    });
+
+    const startStr = formatYmd(monday);
+    const endStr = formatYmd(sunday);
+    const label = `${days[0].dayMonth} a ${days[6].dayMonth}/${sunday.getFullYear()}`;
+    return { startStr, endStr, days, label };
+  };
+
+  const shiftDateStr = (dateStr: string, deltaDays: number) => {
+    try {
+      const dt = new Date((dateStr || todayStr) + 'T12:00:00');
+      dt.setDate(dt.getDate() + deltaDays);
+      return formatYmd(dt);
+    } catch {
+      return todayStr;
+    }
+  };
+
+  const selectReminderDateMode = (
+    mode: 'hoje_atrasados' | 'somente_hoje' | 'semana' | 'data_especifica' | 'periodo',
+    weekOffsetOverride?: number
+  ) => {
+    playAppSound('click');
+    setReminderDateMode(mode);
+    if (typeof weekOffsetOverride === 'number') {
+      setReminderWeekOffset(weekOffsetOverride);
+    }
+    setReminderWeekDayFilter(null);
+    if (mode !== 'hoje_atrasados' && filterType === 'esquecidos') {
+      setFilterType('pendentes');
+    }
+  };
+
+  const reminderSelectedWeekBounds = useMemo(
+    () => getWeekBounds(reminderWeekOffset),
+    [reminderWeekOffset]
+  );
+
+  // Active date/period scope for Lembretes do Dia
+  const reminderPeriodInfo = useMemo(() => {
+    if (reminderDateMode === 'somente_hoje') {
+      return {
+        isStrictRange: true,
+        title: `LEMBRETES DE HOJE (${formatLocalDate(todayStr)})`,
+        subtitle: `Somente pedidos agendados para hoje (${formatLocalDate(todayStr)}), sem pedidos antigos`,
+        matchesDate: (dateStr: string) => dateStr === todayStr
+      };
+    }
+
+    if (reminderDateMode === 'semana') {
+      const weekLabelName =
+        reminderWeekOffset === 0
+          ? 'ESTA SEMANA'
+          : reminderWeekOffset === -1
+            ? 'SEMANA PASSADA'
+            : reminderWeekOffset === 1
+              ? 'PRÓXIMA SEMANA'
+              : `SEMANA (${reminderSelectedWeekBounds.label})`;
+
+      if (reminderWeekDayFilter) {
+        return {
+          isStrictRange: true,
+          title: `LEMBRETES — ${formatLocalDate(reminderWeekDayFilter)}`,
+          subtitle: `Somente pedidos agendados para ${formatLocalDate(reminderWeekDayFilter)} (${weekLabelName}), sem pedidos antigos`,
+          matchesDate: (dateStr: string) => dateStr === reminderWeekDayFilter
+        };
+      }
+
+      return {
+        isStrictRange: true,
+        title:
+          reminderWeekOffset === 0 || reminderWeekOffset === -1 || reminderWeekOffset === 1
+            ? `LEMBRETES — ${weekLabelName} (${reminderSelectedWeekBounds.label})`
+            : `LEMBRETES — ${weekLabelName}`,
+        subtitle: `Somente pedidos com retirada entre ${formatLocalDate(reminderSelectedWeekBounds.startStr)} e ${formatLocalDate(reminderSelectedWeekBounds.endStr)} — sem pedidos antigos`,
+        matchesDate: (dateStr: string) =>
+          dateStr >= reminderSelectedWeekBounds.startStr && dateStr <= reminderSelectedWeekBounds.endStr
+      };
+    }
+
+    if (reminderDateMode === 'data_especifica') {
+      const target = reminderSpecificDate || todayStr;
+      return {
+        isStrictRange: true,
+        title: `LEMBRETES DE ${formatLocalDate(target)}`,
+        subtitle: `Somente pedidos com retirada agendada para ${formatLocalDate(target)} — sem pedidos antigos`,
+        matchesDate: (dateStr: string) => dateStr === target
+      };
+    }
+
+    if (reminderDateMode === 'periodo') {
+      const rawStart = reminderRangeStart || todayStr;
+      const rawEnd = reminderRangeEnd || rawStart;
+      const startStr = rawStart <= rawEnd ? rawStart : rawEnd;
+      const endStr = rawStart <= rawEnd ? rawEnd : rawStart;
+      return {
+        isStrictRange: true,
+        title: `LEMBRETES DE ${formatLocalDate(startStr)} A ${formatLocalDate(endStr)}`,
+        subtitle: `Somente pedidos com retirada entre ${formatLocalDate(startStr)} e ${formatLocalDate(endStr)} — sem pedidos antigos`,
+        matchesDate: (dateStr: string) => dateStr >= startStr && dateStr <= endStr
+      };
+    }
+
+    return {
+      isStrictRange: false,
+      title: 'LEMBRETES DE HOJE',
+      subtitle: 'Pedidos programados para retirada hoje e atrasados não entregues',
+      matchesDate: (dateStr: string) => dateStr <= todayStr
+    };
+  }, [
+    reminderDateMode,
+    reminderWeekOffset,
+    reminderWeekDayFilter,
+    reminderSelectedWeekBounds,
+    reminderSpecificDate,
+    reminderRangeStart,
+    reminderRangeEnd,
+    todayStr
+  ]);
+
+  // Day-by-day active counts when viewing a week in Lembretes
+  const reminderWeekDayCounts = useMemo(() => {
+    const counts: Record<string, number> = {};
+    if (reminderDateMode !== 'semana') return counts;
+    sales.forEach(s => {
+      if (s.status === 'Orçamento' || !s.dataRetirada) return;
+      if (s.statusProducao === 'Entregue') return;
+      if (
+        s.dataRetirada >= reminderSelectedWeekBounds.startStr &&
+        s.dataRetirada <= reminderSelectedWeekBounds.endStr
+      ) {
+        counts[s.dataRetirada] = (counts[s.dataRetirada] || 0) + 1;
+      }
+    });
+    return counts;
+  }, [sales, reminderDateMode, reminderSelectedWeekBounds]);
+
   // Helper to safely calculate how many days late an order is
   const getDaysLate = (dateStr: string) => {
     try {
@@ -362,16 +566,14 @@ export function RemindersManager({ sales, products = [], storeInfo, onUpdateSale
     }
   };
 
-  // Filter sales that are scheduled for pickup today OR un-delivered orders from past days (excluding estimates)
+  // Filter active non-delivered sales matching the selected reminder period (excluding estimates)
   const todaySales = useMemo(() => {
     return sales.filter(s => {
       if (s.status === 'Orçamento' || !s.dataRetirada) return false;
       if (s.statusProducao === 'Entregue') return false;
-      if (s.dataRetirada === todayStr) return true;
-      if (s.dataRetirada < todayStr) return true;
-      return false;
+      return reminderPeriodInfo.matchesDate(s.dataRetirada);
     });
-  }, [sales, todayStr]);
+  }, [sales, reminderPeriodInfo]);
 
   // Filter sales scheduled for pickup tomorrow (excluding estimates)
   const tomorrowSales = useMemo(() => {
@@ -386,19 +588,25 @@ export function RemindersManager({ sales, products = [], storeInfo, onUpdateSale
   // Helper to check if sale has been notified
   const isAvisado = (sale: Sale) => Boolean(sale.avisoProntoSended || sale.statusProducao === 'Pronto para Retirada');
 
-  // Apply visual status filters on today's or forgotten sales
+  // Apply visual status filters on scoped reminders or forgotten sales
   const filteredSales = useMemo(() => {
     let result: Sale[] = [];
     if (filterType === 'esquecidos') {
       result = forgottenSales;
     } else if (filterType === 'concluidos') {
-      result = sales.filter(s => s.status !== 'Orçamento' && s.statusProducao === 'Entregue' && s.dataRetirada && s.dataRetirada <= todayStr);
+      result = sales.filter(
+        s =>
+          s.status !== 'Orçamento' &&
+          s.statusProducao === 'Entregue' &&
+          s.dataRetirada &&
+          reminderPeriodInfo.matchesDate(s.dataRetirada)
+      );
     } else if (filterType === 'avisados') {
       result = todaySales.filter(sale => isAvisado(sale) && sale.statusProducao !== 'Entregue');
     } else if (filterType === 'pendentes') {
       result = todaySales.filter(sale => !isAvisado(sale) && sale.statusProducao !== 'Entregue');
     } else {
-      // 'todos' shows active reminders for today that are not delivered
+      // 'todos' shows active reminders for selected period that are not delivered
       result = todaySales.filter(sale => sale.statusProducao !== 'Entregue');
     }
 
@@ -419,7 +627,7 @@ export function RemindersManager({ sales, products = [], storeInfo, onUpdateSale
       });
     }
 
-    // Sort: Overdue/rolled-over items first (sorted by dataRetirada asc), then today's items
+    // Sort by pickup date ascending
     return [...result].sort((a, b) => {
       const dateA = a.dataRetirada || '';
       const dateB = b.dataRetirada || '';
@@ -428,9 +636,9 @@ export function RemindersManager({ sales, products = [], storeInfo, onUpdateSale
       }
       return 0;
     });
-  }, [todaySales, forgottenSales, filterType, sales, todayStr, searchQuery]);
+  }, [todaySales, forgottenSales, filterType, sales, reminderPeriodInfo, searchQuery]);
 
-  // Counts for Today
+  // Counts for active reminder scope
   const pendingCount = useMemo(() => {
     return todaySales.filter(s => !isAvisado(s) && s.statusProducao !== 'Entregue').length;
   }, [todaySales]);
@@ -440,8 +648,14 @@ export function RemindersManager({ sales, products = [], storeInfo, onUpdateSale
   }, [todaySales]);
 
   const completedCount = useMemo(() => {
-    return sales.filter(s => s.dataRetirada && s.dataRetirada <= todayStr && s.statusProducao === 'Entregue' && s.status !== 'Orçamento').length;
-  }, [sales, todayStr]);
+    return sales.filter(
+      s =>
+        s.dataRetirada &&
+        reminderPeriodInfo.matchesDate(s.dataRetirada) &&
+        s.statusProducao === 'Entregue' &&
+        s.status !== 'Orçamento'
+    ).length;
+  }, [sales, reminderPeriodInfo]);
 
   // Handle reminder click to trigger ready status update & WhatsApp notification
   const handleReminderAction = (sale: Sale) => {
@@ -503,15 +717,6 @@ export function RemindersManager({ sales, products = [], storeInfo, onUpdateSale
     });
   };
 
-  // Turn local format correct for display
-  const formatLocalDate = (dateStr: string) => {
-    try {
-      return new Date(dateStr + 'T12:00:00').toLocaleDateString('pt-BR');
-    } catch {
-      return dateStr;
-    }
-  };
-
   // ============================================================================
   // 📅 PLANEJAMENTO & CAPACIDADE SEMANAL DE ENTREGAS / PRODUÇÃO
   // ============================================================================
@@ -521,45 +726,6 @@ export function RemindersManager({ sales, products = [], storeInfo, onUpdateSale
       .replace(/[\u0300-\u036f]/g, '')
       .toLowerCase()
       .trim();
-
-  const formatYmd = (d: Date) => {
-    const year = d.getFullYear();
-    const month = String(d.getMonth() + 1).padStart(2, '0');
-    const day = String(d.getDate()).padStart(2, '0');
-    return `${year}-${month}-${day}`;
-  };
-
-  const getWeekBounds = (offsetWeeks: number) => {
-    const now = new Date();
-    now.setHours(12, 0, 0, 0);
-    const dayOfWeek = now.getDay(); // 0 = Sun, 1 = Mon ... 6 = Sat
-    const diffToMonday = dayOfWeek === 0 ? -6 : 1 - dayOfWeek;
-    const monday = new Date(now);
-    monday.setDate(now.getDate() + diffToMonday + offsetWeeks * 7);
-
-    const sunday = new Date(monday);
-    sunday.setDate(monday.getDate() + 6);
-
-    const shortDays = ['Seg', 'Ter', 'Qua', 'Qui', 'Sex', 'Sáb', 'Dom'];
-    const fullDays = ['Segunda', 'Terça', 'Quarta', 'Quinta', 'Sexta', 'Sábado', 'Domingo'];
-
-    const days = Array.from({ length: 7 }, (_, idx) => {
-      const dt = new Date(monday);
-      dt.setDate(monday.getDate() + idx);
-      const dateStr = formatYmd(dt);
-      return {
-        dateStr,
-        weekdayShort: shortDays[idx],
-        weekdayFull: fullDays[idx],
-        dayMonth: `${String(dt.getDate()).padStart(2, '0')}/${String(dt.getMonth() + 1).padStart(2, '0')}`
-      };
-    });
-
-    const startStr = formatYmd(monday);
-    const endStr = formatYmd(sunday);
-    const label = `${days[0].dayMonth} a ${days[6].dayMonth}/${sunday.getFullYear()}`;
-    return { startStr, endStr, days, label };
-  };
 
   const jumpToWeekOfDate = (dateStr: string) => {
     if (!dateStr) return;
@@ -1540,79 +1706,380 @@ export function RemindersManager({ sales, products = [], storeInfo, onUpdateSale
       {activeSubTab === 'lembretes' && (
         <>
           {/* Upper Date Display Jumbotron */}
-          <div className="bg-zinc-900 border border-zinc-800 rounded-2xl p-6 shadow-md flex flex-col md:flex-row items-start md:items-center justify-between gap-4">
-        <div className="flex items-center gap-3.5">
-          <div className="h-12 w-12 rounded-xl bg-brand-pink/10 border border-brand-pink/20 flex items-center justify-center text-brand-pink shrink-0">
-            <Calendar className="h-6 w-6" />
-          </div>
-          <div>
-            <span className="text-[10px] text-brand-pink font-extrabold uppercase tracking-widest">{getDayOfWeekName()}</span>
-            <h2 className="text-lg font-bold text-zinc-100">{getFormattedDateLong()}</h2>
-            <p className="text-[11px] text-zinc-400 mt-0.5">Pedidos programados para retirada hoje na Oxente Festeje</p>
-          </div>
-        </div>
+          <div className="bg-zinc-900 border border-zinc-800 rounded-2xl p-6 shadow-md space-y-4">
+            <div className="flex flex-col md:flex-row items-start md:items-center justify-between gap-4">
+              <div className="flex items-center gap-3.5">
+                <div className="h-12 w-12 rounded-xl bg-brand-pink/10 border border-brand-pink/20 flex items-center justify-center text-brand-pink shrink-0">
+                  <Calendar className="h-6 w-6" />
+                </div>
+                <div>
+                  <span className="text-[10px] text-brand-pink font-extrabold uppercase tracking-widest">{getDayOfWeekName()}</span>
+                  <h2 className="text-lg font-bold text-zinc-100">{getFormattedDateLong()}</h2>
+                  <p className="text-[11px] text-zinc-400 mt-0.5">{reminderPeriodInfo.subtitle}</p>
+                </div>
+              </div>
 
-        {/* Dynamic counter buttons */}
-        <div className="flex gap-2 flex-wrap sm:flex-nowrap">
-          <button
-            type="button"
-            onClick={() => {
-              playAppSound('click');
-              setFilterType('todos');
-            }}
-            className={`px-3 py-2 rounded-xl text-center min-w-[70px] transition-all cursor-pointer border ${
-              filterType === 'todos'
-                ? 'bg-brand-pink text-black border-brand-pink font-extrabold'
-                : 'bg-black/40 border-zinc-850 hover:bg-zinc-800/40 text-zinc-200'
-            }`}
-          >
-            <span className={`text-[9px] font-extrabold uppercase block select-none ${filterType === 'todos' ? 'text-black/70' : 'text-zinc-500'}`}>Total</span>
-            <span className="text-sm font-black">{todaySales.length}</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              playAppSound('click');
-              setFilterType('pendentes');
-            }}
-            className={`px-3 py-2 rounded-xl text-center min-w-[70px] transition-all cursor-pointer border ${
-              filterType === 'pendentes'
-                ? 'bg-amber-500 text-black border-amber-500 font-extrabold'
-                : 'bg-amber-955/10 border-amber-900/30 hover:bg-amber-955/25 text-amber-400'
-            }`}
-          >
-            <span className={`text-[9px] font-extrabold uppercase block select-none ${filterType === 'pendentes' ? 'text-black/70' : 'text-amber-500'}`}>Pendentes</span>
-            <span className="text-sm font-black">{pendingCount}</span>
-          </button>
-          <button
-            type="button"
-            id="btn-encomendas-esquecidas"
-            onClick={() => {
-              playAppSound('click');
-              setFilterType('esquecidos');
-            }}
-            className={`px-3 py-2 rounded-xl text-center min-w-[70px] transition-all cursor-pointer border relative overflow-hidden ${
-              filterType === 'esquecidos'
-                ? 'bg-rose-600 text-white border-rose-500 font-extrabold shadow-md shadow-rose-950/50'
-                : 'bg-red-955/15 border-red-900/30 hover:bg-red-955/35 text-red-400'
-            } ${forgottenSales.length > 0 ? 'animate-pulse' : ''}`}
-            title="Mostrar Encomendas Esquecidas (Agendadas para datas passadas e não entregues)"
-          >
-            {forgottenSales.length > 0 && (
-              <span className="absolute top-0 right-0 h-1.5 w-1.5 bg-red-400 rounded-full animate-ping" />
-            )}
-            <span className={`text-[9px] font-extrabold uppercase block select-none ${filterType === 'esquecidos' ? 'text-white/80' : 'text-red-500'}`}>Esquecidas</span>
-            <span className="text-sm font-black">{forgottenSales.length}</span>
-          </button>
-        </div>
-      </div>
+              {/* Dynamic counter buttons */}
+              <div className="flex gap-2 flex-wrap sm:flex-nowrap">
+                <button
+                  type="button"
+                  onClick={() => {
+                    playAppSound('click');
+                    setFilterType('todos');
+                  }}
+                  className={`px-3 py-2 rounded-xl text-center min-w-[70px] transition-all cursor-pointer border ${
+                    filterType === 'todos'
+                      ? 'bg-brand-pink text-black border-brand-pink font-extrabold'
+                      : 'bg-black/40 border-zinc-850 hover:bg-zinc-800/40 text-zinc-200'
+                  }`}
+                >
+                  <span className={`text-[9px] font-extrabold uppercase block select-none ${filterType === 'todos' ? 'text-black/70' : 'text-zinc-500'}`}>Total</span>
+                  <span className="text-sm font-black">{todaySales.length}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    playAppSound('click');
+                    setFilterType('pendentes');
+                  }}
+                  className={`px-3 py-2 rounded-xl text-center min-w-[70px] transition-all cursor-pointer border ${
+                    filterType === 'pendentes'
+                      ? 'bg-amber-500 text-black border-amber-500 font-extrabold'
+                      : 'bg-amber-955/10 border-amber-900/30 hover:bg-amber-955/25 text-amber-400'
+                  }`}
+                >
+                  <span className={`text-[9px] font-extrabold uppercase block select-none ${filterType === 'pendentes' ? 'text-black/70' : 'text-amber-500'}`}>Pendentes</span>
+                  <span className="text-sm font-black">{pendingCount}</span>
+                </button>
+                <button
+                  type="button"
+                  id="btn-encomendas-esquecidas"
+                  onClick={() => {
+                    playAppSound('click');
+                    setFilterType('esquecidos');
+                  }}
+                  className={`px-3 py-2 rounded-xl text-center min-w-[70px] transition-all cursor-pointer border relative overflow-hidden ${
+                    filterType === 'esquecidos'
+                      ? 'bg-rose-600 text-white border-rose-500 font-extrabold shadow-md shadow-rose-950/50'
+                      : 'bg-red-955/15 border-red-900/30 hover:bg-red-955/35 text-red-400'
+                  } ${forgottenSales.length > 0 ? 'animate-pulse' : ''}`}
+                  title="Mostrar todas as Encomendas Esquecidas (datas anteriores a hoje e não entregues)"
+                >
+                  {forgottenSales.length > 0 && (
+                    <span className="absolute top-0 right-0 h-1.5 w-1.5 bg-red-400 rounded-full animate-ping" />
+                  )}
+                  <span className={`text-[9px] font-extrabold uppercase block select-none ${filterType === 'esquecidos' ? 'text-white/80' : 'text-red-500'}`}>Esquecidas</span>
+                  <span className="text-sm font-black">{forgottenSales.length}</span>
+                </button>
+              </div>
+            </div>
 
-      {/* Grid Layout: Left 2 cols for Today, Right 1 col for Tomorrow */}
+            {/* Date / Week Selector Bar */}
+            <div className="pt-3.5 border-t border-zinc-800/80 space-y-3 no-print">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="text-[10px] font-black uppercase tracking-wider text-zinc-400 flex items-center gap-1.5">
+                    <CalendarDays className="h-3.5 w-3.5 text-brand-pink" />
+                    Selecionar Data ou Semana para Avisar:
+                  </span>
+                  {reminderPeriodInfo.isStrictRange && (
+                    <span className="text-[9.5px] font-bold px-2 py-0.5 rounded-md bg-emerald-500/10 text-emerald-300 border border-emerald-500/25">
+                      ✓ Sem pedidos antigos fora do período
+                    </span>
+                  )}
+                </div>
+                {reminderDateMode !== 'hoje_atrasados' && (
+                  <button
+                    type="button"
+                    onClick={() => selectReminderDateMode('hoje_atrasados')}
+                    className="text-[10px] font-bold text-zinc-400 hover:text-zinc-200 underline underline-offset-2 self-start sm:self-auto cursor-pointer"
+                  >
+                    Voltar p/ Hoje + Atrasados
+                  </button>
+                )}
+              </div>
+
+              <div className="flex flex-wrap gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => selectReminderDateMode('hoje_atrasados')}
+                  className={`px-2.5 py-1.5 rounded-lg text-[11px] font-bold transition-all cursor-pointer border ${
+                    reminderDateMode === 'hoje_atrasados'
+                      ? 'bg-brand-pink text-black border-brand-pink font-black'
+                      : 'bg-zinc-950 border-zinc-800 text-zinc-300 hover:border-zinc-700 hover:text-white'
+                  }`}
+                >
+                  Hoje + Atrasados
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => selectReminderDateMode('somente_hoje')}
+                  className={`px-2.5 py-1.5 rounded-lg text-[11px] font-bold transition-all cursor-pointer border ${
+                    reminderDateMode === 'somente_hoje'
+                      ? 'bg-emerald-500 text-black border-emerald-400 font-black'
+                      : 'bg-zinc-950 border-zinc-800 text-zinc-300 hover:border-zinc-700 hover:text-white'
+                  }`}
+                >
+                  Só Hoje
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => selectReminderDateMode('semana', 0)}
+                  className={`px-2.5 py-1.5 rounded-lg text-[11px] font-bold transition-all cursor-pointer border ${
+                    reminderDateMode === 'semana' && reminderWeekOffset === 0
+                      ? 'bg-sky-500 text-black border-sky-400 font-black'
+                      : 'bg-zinc-950 border-zinc-800 text-zinc-300 hover:border-zinc-700 hover:text-white'
+                  }`}
+                >
+                  Esta Semana
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => selectReminderDateMode('semana', -1)}
+                  className={`px-2.5 py-1.5 rounded-lg text-[11px] font-bold transition-all cursor-pointer border ${
+                    reminderDateMode === 'semana' && reminderWeekOffset === -1
+                      ? 'bg-amber-500 text-black border-amber-400 font-black'
+                      : 'bg-zinc-950 border-zinc-800 text-zinc-300 hover:border-zinc-700 hover:text-white'
+                  }`}
+                >
+                  Semana Passada
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => selectReminderDateMode('semana', 1)}
+                  className={`px-2.5 py-1.5 rounded-lg text-[11px] font-bold transition-all cursor-pointer border ${
+                    reminderDateMode === 'semana' && reminderWeekOffset === 1
+                      ? 'bg-purple-500 text-white border-purple-400 font-black'
+                      : 'bg-zinc-950 border-zinc-800 text-zinc-300 hover:border-zinc-700 hover:text-white'
+                  }`}
+                >
+                  Próxima Semana
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => selectReminderDateMode('data_especifica')}
+                  className={`px-2.5 py-1.5 rounded-lg text-[11px] font-bold transition-all cursor-pointer border ${
+                    reminderDateMode === 'data_especifica'
+                      ? 'bg-brand-pink text-black border-brand-pink font-black'
+                      : 'bg-zinc-950 border-zinc-800 text-zinc-300 hover:border-zinc-700 hover:text-white'
+                  }`}
+                >
+                  📅 Data Específica
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => selectReminderDateMode('periodo')}
+                  className={`px-2.5 py-1.5 rounded-lg text-[11px] font-bold transition-all cursor-pointer border ${
+                    reminderDateMode === 'periodo'
+                      ? 'bg-brand-pink text-black border-brand-pink font-black'
+                      : 'bg-zinc-950 border-zinc-800 text-zinc-300 hover:border-zinc-700 hover:text-white'
+                  }`}
+                >
+                  📆 Período (De / Até)
+                </button>
+              </div>
+
+              {/* Contextual Controls for Week Mode */}
+              {reminderDateMode === 'semana' && (
+                <div className="bg-zinc-950/90 border border-zinc-800 rounded-xl p-3 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          playAppSound('click');
+                          setReminderWeekOffset(prev => prev - 1);
+                          setReminderWeekDayFilter(null);
+                        }}
+                        className="p-1.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-zinc-300 hover:text-white transition-colors cursor-pointer"
+                        title="Semana anterior"
+                      >
+                        <ChevronLeft className="h-4 w-4" />
+                      </button>
+                      <span className="text-xs font-extrabold text-zinc-100 px-2.5 py-1 rounded-lg bg-zinc-900 border border-zinc-800">
+                        Semana: {reminderSelectedWeekBounds.label}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          playAppSound('click');
+                          setReminderWeekOffset(prev => prev + 1);
+                          setReminderWeekDayFilter(null);
+                        }}
+                        className="p-1.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-zinc-300 hover:text-white transition-colors cursor-pointer"
+                        title="Próxima semana"
+                      >
+                        <ChevronRight className="h-4 w-4" />
+                      </button>
+                    </div>
+                    {reminderWeekDayFilter && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          playAppSound('click');
+                          setReminderWeekDayFilter(null);
+                        }}
+                        className="text-[10.5px] font-bold text-sky-400 hover:text-sky-300 cursor-pointer"
+                      >
+                        Mostrar semana inteira
+                      </button>
+                    )}
+                  </div>
+
+                  {/* Quick day strip within the selected week */}
+                  <div className="grid grid-cols-4 sm:grid-cols-8 gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        playAppSound('click');
+                        setReminderWeekDayFilter(null);
+                      }}
+                      className={`py-1.5 px-2 rounded-lg text-[10px] font-bold border transition-all cursor-pointer text-center ${
+                        reminderWeekDayFilter === null
+                          ? 'bg-sky-500/20 border-sky-400/60 text-sky-200 font-black'
+                          : 'bg-zinc-900/70 border-zinc-800 text-zinc-400 hover:text-zinc-200'
+                      }`}
+                    >
+                      <span className="block">Todos</span>
+                      <span className="text-[9px] font-mono opacity-80">
+                        {(Object.values(reminderWeekDayCounts) as number[]).reduce((a, b) => a + b, 0)}
+                      </span>
+                    </button>
+                    {reminderSelectedWeekBounds.days.map(day => {
+                      const count = reminderWeekDayCounts[day.dateStr] || 0;
+                      const isSelectedDay = reminderWeekDayFilter === day.dateStr;
+                      const isToday = day.dateStr === todayStr;
+                      return (
+                        <button
+                          key={day.dateStr}
+                          type="button"
+                          onClick={() => {
+                            playAppSound('click');
+                            setReminderWeekDayFilter(prev => (prev === day.dateStr ? null : day.dateStr));
+                          }}
+                          className={`py-1.5 px-1.5 rounded-lg text-[10px] font-bold border transition-all cursor-pointer text-center ${
+                            isSelectedDay
+                              ? 'bg-brand-pink text-black border-brand-pink font-black'
+                              : isToday
+                                ? 'bg-brand-pink/10 border-brand-pink/40 text-zinc-100 hover:bg-brand-pink/20'
+                                : 'bg-zinc-900/70 border-zinc-800 text-zinc-300 hover:border-zinc-700'
+                          }`}
+                        >
+                          <span className="block leading-tight">{day.weekdayShort}</span>
+                          <span className={`block text-[9px] font-mono ${isSelectedDay ? 'text-black/75' : 'text-zinc-500'}`}>
+                            {day.dayMonth}
+                          </span>
+                          <span
+                            className={`inline-block mt-0.5 text-[9px] font-black px-1.5 rounded ${
+                              isSelectedDay
+                                ? 'bg-black/20 text-black'
+                                : count > 0
+                                  ? 'bg-amber-500/15 text-amber-300'
+                                  : 'text-zinc-600'
+                            }`}
+                          >
+                            {count}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {/* Contextual Controls for Specific Date Mode */}
+              {reminderDateMode === 'data_especifica' && (
+                <div className="bg-zinc-950/90 border border-zinc-800 rounded-xl p-3 flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      playAppSound('click');
+                      setReminderSpecificDate(prev => shiftDateStr(prev, -1));
+                    }}
+                    className="p-1.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-zinc-300 hover:text-white transition-colors cursor-pointer"
+                    title="Dia anterior"
+                  >
+                    <ChevronLeft className="h-4 w-4" />
+                  </button>
+                  <input
+                    type="date"
+                    value={reminderSpecificDate}
+                    onChange={(e) => {
+                      if (e.target.value) setReminderSpecificDate(e.target.value);
+                    }}
+                    className="bg-zinc-900 border border-zinc-700 rounded-lg px-3 py-1.5 text-xs font-bold text-zinc-100 focus:outline-none focus:border-brand-pink"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      playAppSound('click');
+                      setReminderSpecificDate(prev => shiftDateStr(prev, 1));
+                    }}
+                    className="p-1.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-zinc-300 hover:text-white transition-colors cursor-pointer"
+                    title="Próximo dia"
+                  >
+                    <ChevronRight className="h-4 w-4" />
+                  </button>
+                  <span className="text-[11px] font-semibold text-zinc-400">
+                    {getWeekdayPt(reminderSpecificDate)}
+                  </span>
+                  {reminderSpecificDate !== todayStr && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        playAppSound('click');
+                        setReminderSpecificDate(todayStr);
+                      }}
+                      className="ml-auto text-[10.5px] font-bold px-2.5 py-1 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-zinc-200 cursor-pointer"
+                    >
+                      Ir para Hoje
+                    </button>
+                  )}
+                </div>
+              )}
+
+              {/* Contextual Controls for Custom Date Range Mode */}
+              {reminderDateMode === 'periodo' && (
+                <div className="bg-zinc-950/90 border border-zinc-800 rounded-xl p-3 flex flex-wrap items-center gap-3">
+                  <label className="flex items-center gap-2 text-[11px] font-bold text-zinc-400">
+                    <span>De:</span>
+                    <input
+                      type="date"
+                      value={reminderRangeStart}
+                      onChange={(e) => {
+                        if (e.target.value) setReminderRangeStart(e.target.value);
+                      }}
+                      className="bg-zinc-900 border border-zinc-700 rounded-lg px-2.5 py-1.5 text-xs font-bold text-zinc-100 focus:outline-none focus:border-brand-pink"
+                    />
+                  </label>
+                  <label className="flex items-center gap-2 text-[11px] font-bold text-zinc-400">
+                    <span>Até:</span>
+                    <input
+                      type="date"
+                      value={reminderRangeEnd}
+                      onChange={(e) => {
+                        if (e.target.value) setReminderRangeEnd(e.target.value);
+                      }}
+                      className="bg-zinc-900 border border-zinc-700 rounded-lg px-2.5 py-1.5 text-xs font-bold text-zinc-100 focus:outline-none focus:border-brand-pink"
+                    />
+                  </label>
+                </div>
+              )}
+            </div>
+          </div>
+
+      {/* Grid Layout: Left 2 cols for Active Reminders, Right 1 col for Tomorrow */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6 items-start">
         
-        {/* Left main section - Today's Reminders */}
+        {/* Left main section - Scoped Reminders */}
         <div className="lg:col-span-2 space-y-5">
-          <div className="flex items-center justify-between border-b border-zinc-800 pb-3">
+          <div className="flex items-center justify-between border-b border-zinc-800 pb-3 gap-2 flex-wrap">
             <h3 className="text-sm font-bold text-brand-pink tracking-wide flex items-center gap-2 select-none uppercase">
               {filterType === 'esquecidos' ? (
                 <>
@@ -1620,7 +2087,7 @@ export function RemindersManager({ sales, products = [], storeInfo, onUpdateSale
                 </>
               ) : (
                 <>
-                  <span>🔔</span> LEMBRETES DE HOJE
+                  <span>🔔</span> {reminderPeriodInfo.title}
                 </>
               )}
             </h3>
@@ -1638,16 +2105,22 @@ export function RemindersManager({ sales, products = [], storeInfo, onUpdateSale
               <h4 className="font-bold text-zinc-200">
                 {filterType === 'esquecidos' 
                   ? 'Como funcionam as Encomendas Esquecidas?' 
-                  : 'Como funcionam os Lembretes do Dia?'}
+                  : reminderPeriodInfo.isStrictRange
+                    ? 'Filtro por Data / Semana Ativo'
+                    : 'Como funcionam os Lembretes do Dia?'}
               </h4>
               <p>
                 {filterType === 'esquecidos' ? (
                   <>
-                    Estes são os pedidos com retirada agendada para <strong>datas anteriores a hoje</strong> que ainda não constam como entregues. Clique em <strong className="text-rose-450 font-semibold">"Avisar Pronto &amp; Contatar"</strong> para preparar a mensagem de aviso no WhatsApp, cobrando novamente a retirada.
+                    Estes são todos os pedidos com retirada agendada para <strong>datas anteriores a hoje</strong> que ainda não constam como entregues. Clique em <strong className="text-rose-450 font-semibold">"Avisar Pronto &amp; Contatar"</strong> para preparar a mensagem de aviso no WhatsApp, cobrando novamente a retirada.
+                  </>
+                ) : reminderPeriodInfo.isStrictRange ? (
+                  <>
+                    Exibindo <strong>somente</strong> os pedidos com data de retirada dentro do período escolhido — pedidos antigos de outras semanas ficam ocultos para facilitar seus avisos de pronto.
                   </>
                 ) : (
                   <>
-                    Rastreie os pedidos com retirada agendada para hoje ou rolados de datas anteriores não entregues. Pedidos pendentes de dias passados continuam aparecendo <strong>automática e diariamente</strong> nos Lembretes do Dia até serem concluídos/entregues.
+                    Rastreie os pedidos com retirada agendada para hoje ou rolados de datas anteriores não entregues. Use os botões acima para filtrar <strong>Só Hoje</strong>, <strong>Esta Semana</strong>, <strong>Semana Passada</strong> ou qualquer data específica sem misturar pedidos antigos.
                   </>
                 )}
               </p>
@@ -1837,7 +2310,7 @@ export function RemindersManager({ sales, products = [], storeInfo, onUpdateSale
                         Pedido #{sale.numeroPedido || sale.id.substring(0, 5).toUpperCase()}
                       </span>
 
-                      {sale.dataRetirada && sale.dataRetirada < todayStr && (
+                      {sale.dataRetirada && sale.dataRetirada < todayStr && sale.statusProducao !== 'Entregue' && (
                         <button
                           type="button"
                           onClick={() => {
@@ -2002,48 +2475,76 @@ export function RemindersManager({ sales, products = [], storeInfo, onUpdateSale
                           <span>{sale.telefoneCliente}</span>
                         </p>
                       )}
-                      {sale.dataRetirada && sale.dataRetirada !== todayStr && (
+                      {sale.dataRetirada && sale.dataRetirada < todayStr && (
                         <div className="mt-1.5 space-y-1.5">
                           <p className="text-[11px] text-rose-400 font-bold flex items-center gap-1.5 bg-rose-950/10 border border-rose-900/15 px-2.5 py-1 rounded-lg">
                             <Calendar className="h-3.5 w-3.5 text-rose-400 shrink-0" />
-                            <span>Retirada original: {formatLocalDate(sale.dataRetirada)} ({getDaysLate(sale.dataRetirada)} {getDaysLate(sale.dataRetirada) === 1 ? 'dia' : 'dias'} de atraso - Rolado para Hoje)</span>
+                            <span>
+                              {sale.statusProducao === 'Entregue'
+                                ? `Retirada: ${formatLocalDate(sale.dataRetirada)} (${getWeekdayPt(sale.dataRetirada)})`
+                                : reminderDateMode === 'hoje_atrasados' || filterType === 'esquecidos'
+                                  ? `Retirada original: ${formatLocalDate(sale.dataRetirada)} (${getDaysLate(sale.dataRetirada)} ${getDaysLate(sale.dataRetirada) === 1 ? 'dia' : 'dias'} de atraso - Rolado para Hoje)`
+                                  : `Retirada: ${formatLocalDate(sale.dataRetirada)} (${getWeekdayPt(sale.dataRetirada)}) — há ${getDaysLate(sale.dataRetirada)} ${getDaysLate(sale.dataRetirada) === 1 ? 'dia' : 'dias'}`}
+                            </span>
                           </p>
-                          <div className="flex items-center gap-2 flex-wrap">
-                            <button
-                              type="button"
-                              onClick={() => {
-                                playAppSound('click');
-                                onUpdateSale({
-                                  ...sale,
-                                  dataRetirada: todayStr,
-                                  dataAvisoAtraso: undefined,
-                                  foiAlterado: true,
-                                  editadoEm: new Date().toISOString()
-                                });
-                              }}
-                              className="text-[10px] font-extrabold bg-blue-950/40 hover:bg-blue-900/60 text-blue-300 border border-blue-800/40 px-2.5 py-1 rounded-lg cursor-pointer transition-colors flex items-center gap-1"
-                              title="Atualizar a data de retirada oficialmente para HOJE"
-                            >
-                              <span>📅 Atualizar Data para Hoje</span>
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => {
-                                playAppSound('click');
-                                onUpdateSale({
-                                  ...sale,
-                                  dataRetirada: tomorrowStr,
-                                  dataAvisoAtraso: undefined,
-                                  foiAlterado: true,
-                                  editadoEm: new Date().toISOString()
-                                });
-                              }}
-                              className="text-[10px] font-extrabold bg-purple-950/40 hover:bg-purple-900/60 text-purple-300 border border-purple-800/40 px-2.5 py-1 rounded-lg cursor-pointer transition-colors flex items-center gap-1"
-                              title="Adiar a data de retirada officially para AMANHÃ"
-                            >
-                              <span>⏭️ Adiar p/ Amanhã</span>
-                            </button>
-                          </div>
+                          {sale.statusProducao !== 'Entregue' && (
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  playAppSound('click');
+                                  onUpdateSale({
+                                    ...sale,
+                                    dataRetirada: todayStr,
+                                    dataAvisoAtraso: undefined,
+                                    foiAlterado: true,
+                                    editadoEm: new Date().toISOString()
+                                  });
+                                }}
+                                className="text-[10px] font-extrabold bg-blue-950/40 hover:bg-blue-900/60 text-blue-300 border border-blue-800/40 px-2.5 py-1 rounded-lg cursor-pointer transition-colors flex items-center gap-1"
+                                title="Atualizar a data de retirada oficialmente para HOJE"
+                              >
+                                <span>📅 Atualizar Data para Hoje</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  playAppSound('click');
+                                  onUpdateSale({
+                                    ...sale,
+                                    dataRetirada: tomorrowStr,
+                                    dataAvisoAtraso: undefined,
+                                    foiAlterado: true,
+                                    editadoEm: new Date().toISOString()
+                                  });
+                                }}
+                                className="text-[10px] font-extrabold bg-purple-950/40 hover:bg-purple-900/60 text-purple-300 border border-purple-800/40 px-2.5 py-1 rounded-lg cursor-pointer transition-colors flex items-center gap-1"
+                                title="Adiar a data de retirada oficialmente para AMANHÃ"
+                              >
+                                <span>⏭️ Adiar p/ Amanhã</span>
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      )}
+                      {sale.dataRetirada && sale.dataRetirada > todayStr && (
+                        <div className="mt-1.5">
+                          <p className="text-[11px] text-sky-300 font-bold flex items-center gap-1.5 bg-sky-950/25 border border-sky-800/35 px-2.5 py-1 rounded-lg w-fit">
+                            <Calendar className="h-3.5 w-3.5 text-sky-400 shrink-0" />
+                            <span>
+                              Retirada agendada: {formatLocalDate(sale.dataRetirada)} ({getWeekdayPt(sale.dataRetirada)})
+                            </span>
+                          </p>
+                        </div>
+                      )}
+                      {sale.dataRetirada && sale.dataRetirada === todayStr && reminderDateMode !== 'hoje_atrasados' && (
+                        <div className="mt-1.5">
+                          <p className="text-[11px] text-emerald-300 font-bold flex items-center gap-1.5 bg-emerald-950/25 border border-emerald-800/35 px-2.5 py-1 rounded-lg w-fit">
+                            <Calendar className="h-3.5 w-3.5 text-emerald-400 shrink-0" />
+                            <span>
+                              Retirada: Hoje ({formatLocalDate(sale.dataRetirada)})
+                            </span>
+                          </p>
                         </div>
                       )}
                     </div>
@@ -2400,15 +2901,19 @@ export function RemindersManager({ sales, products = [], storeInfo, onUpdateSale
                     {filterType === 'esquecidos' 
                       ? 'Nenhuma encomenda esquecida encontrada' 
                       : filterType === 'avisados'
-                        ? 'Nenhum pedido avisado aguardando retirada'
-                        : 'Sem lembretes pendentes para avisar hoje! 🎉'}
+                        ? 'Nenhum pedido avisado aguardando retirada neste período'
+                        : filterType === 'concluidos'
+                          ? 'Nenhum pedido entregue neste período'
+                          : reminderPeriodInfo.isStrictRange
+                            ? 'Sem lembretes pendentes para avisar neste período! 🎉'
+                            : 'Sem lembretes pendentes para avisar hoje! 🎉'}
                   </h4>
                   <p className="text-[10.5px] text-zinc-500 mt-0.5">
                     {filterType === 'esquecidos'
                       ? 'Todos os pedidos de datas passadas foram devidamente entregues ou faturados!'
                       : filterType === 'avisados'
                         ? 'Os pedidos que já foram avisados ao cliente e ainda não foram entregues aparecerão aqui.'
-                        : 'Altere os botões de filtro acima ou confira os demais dias.'}
+                        : 'Altere os botões de data/semana ou os filtros de status acima.'}
                   </p>
                 </div>
               </div>

@@ -1084,24 +1084,22 @@ export function SalesManager({ products, sales, storeInfo, onRecordSale, onUpdat
       .filter(item => item.produtoId !== 'artedesign-service' && item.produtoId !== 'segundaarte-service' && item.produtoId !== 'taxaurgencia-service' && item.produtoId !== 'taxacartao-service')
       .reduce((sum, item) => sum + item.quantidade, 0);
 
-    // Buscar vendas frescas da nuvem para garantir numeração de pedidos sem conflitos (conexão certa)
-    let finalSalesList = sales;
-    try {
-      const dbSaless = await dbSupabase.fetchSales();
-      if (dbSaless && dbSaless.length > 0) {
-        finalSalesList = dbSaless;
+    // Buscar apenas o último número de pedido na nuvem (consulta super leve) sem baixar o histórico inteiro
+    let remoteMaxOrderNumber: number | null = null;
+    if (registroTipo !== 'Orçamento') {
+      try {
+        remoteMaxOrderNumber = await dbSupabase.fetchLatestOrderNumber();
+      } catch (err) {
+        console.warn('Erro ao consultar último número de pedido na nuvem:', err);
       }
-    } catch (err) {
-      console.warn('Erro ao carregar vendas frescas da nuvem:', err);
     }
 
     // Gerar número de pedido sequencial automaticamente a partir de 30000
-    const numericPedidoNumbers = finalSalesList
+    const numericPedidoNumbers = sales
       .map(s => parseInt(s.numeroPedido || '', 10))
       .filter(num => !isNaN(num));
-    const nextPedidoNumber = numericPedidoNumbers.length > 0 
-      ? Math.max(...numericPedidoNumbers, 29999) + 1 
-      : 30000;
+    const localMax = numericPedidoNumbers.length > 0 ? Math.max(...numericPedidoNumbers) : 29999;
+    const nextPedidoNumber = Math.max(localMax, remoteMaxOrderNumber || 29999, 29999) + 1;
 
     const customerFirstName = cliente.trim().split(' ')[0].replace(/[^a-zA-Z]/g, '').toUpperCase();
     const customerPedNum = registroTipo === 'Orçamento' ? Date.now().toString().substring(8) : String(nextPedidoNumber);

@@ -10,12 +10,23 @@ export interface SupabaseErrorDetail {
 
 export let lastSupabaseError: SupabaseErrorDetail | null = null;
 export let isUsersTableSupported = true;
+export let lastStoreInfoFetchNotFound = false;
 
 export function getFormattedSupabaseError(fallback = 'Erro desconhecido'): string {
   if (!lastSupabaseError) return fallback;
+  const rawMsg = lastSupabaseError.message || '';
+  if (
+    rawMsg.includes('<!DOCTYPE html>') ||
+    rawMsg.includes('<html') ||
+    rawMsg.includes('522') ||
+    rawMsg.toLowerCase().includes('failed to fetch') ||
+    rawMsg.toLowerCase().includes('timed out')
+  ) {
+    return 'Servidor do Supabase temporariamente instável ou sem resposta (modo offline ativo).';
+  }
   const parts = [];
   if (lastSupabaseError.code) parts.push(`[Código: ${lastSupabaseError.code}]`);
-  parts.push(lastSupabaseError.message);
+  parts.push(rawMsg);
   if (lastSupabaseError.details) parts.push(` - Detalhes: ${lastSupabaseError.details}`);
   if (lastSupabaseError.hint) parts.push(` - Dica: ${lastSupabaseError.hint}`);
   return parts.join(' ');
@@ -660,20 +671,29 @@ const isNetworkFetchError = (err: any): boolean => {
          lowerMsg.includes('typeerror') || 
          lowerMsg.includes('fetch') ||
          lowerMsg.includes('internet') ||
-         lowerMsg.includes('offline');
+         lowerMsg.includes('offline') ||
+         lowerMsg.includes('timed out') ||
+         lowerMsg.includes('timeout') ||
+         lowerMsg.includes('<!doctype html') ||
+         lowerMsg.includes('<html') ||
+         lowerMsg.includes('522') ||
+         lowerMsg.includes('502') ||
+         lowerMsg.includes('503') ||
+         lowerMsg.includes('504') ||
+         lowerMsg.includes('abort');
 };
 
 const realDbSupabase = {
   // Test connection to verify URL and KEY are valid
-  async testConnection(): Promise<{ success: boolean; error?: string; tablesConfigured?: boolean }> {
+  async testConnection(): Promise<{ success: boolean; error?: string; tablesConfigured?: boolean; offline?: boolean }> {
     try {
-      const { data, error } = await supabase.from('oxente_store_info').select('*').limit(1);
+      const { data, error } = await supabase.from('oxente_store_info').select('key').limit(1);
       if (error) {
         lastSupabaseError = error;
-        // Handle network fetch errors gracefully
+        // Handle network fetch / Cloudflare 522 timeout errors gracefully
         if (isNetworkFetchError(error)) {
-          console.warn('Conectividade offline ou erro de rede detectado durante o teste de conexão do Supabase. Prosseguindo em modo offline...');
-          return { success: true, tablesConfigured: true };
+          console.warn('Conectividade offline ou instabilidade do Supabase detectada durante o teste de conexão. Prosseguindo em modo offline...');
+          return { success: true, tablesConfigured: true, offline: true };
         }
         // Handle specifically "relation does not exist" error
         if (error.code === '42P01') {
@@ -687,7 +707,7 @@ const realDbSupabase = {
       if (userError) {
         if (isNetworkFetchError(userError)) {
           console.warn('Conectividade offline ou erro de rede detectado ao verificar tabela oxente_users.');
-          return { success: true, tablesConfigured: true };
+          return { success: true, tablesConfigured: true, offline: true };
         }
         if (
           userError.code === '42P01' || 
@@ -710,11 +730,11 @@ const realDbSupabase = {
       }
 
       lastSupabaseError = null;
-      return { success: true, tablesConfigured: true };
+      return { success: true, tablesConfigured: true, offline: false };
     } catch (e: any) {
       if (isNetworkFetchError(e)) {
         console.warn('Erro de rede genérico capturado no teste de conexão do Supabase:', e);
-        return { success: true, tablesConfigured: true };
+        return { success: true, tablesConfigured: true, offline: true };
       }
       lastSupabaseError = { message: e.message || String(e) };
       return { success: false, error: e.message || String(e) };
@@ -992,6 +1012,35 @@ const realDbSupabase = {
     }
   },
 
+  // Lightweight query to fetch only the latest order numbers without downloading the entire sales table
+  async fetchLatestOrderNumber(): Promise<number | null> {
+    try {
+      const queryPromise = supabase
+        .from('oxente_sales')
+        .select('numero_pedido')
+        .not('numero_pedido', 'is', null)
+        .order('data', { ascending: false })
+        .limit(50);
+
+      const timeoutPromise = new Promise<{ data: null; error: { message: string } }>((resolve) => {
+        setTimeout(() => resolve({ data: null, error: { message: 'timeout' } }), 4000);
+      });
+
+      const { data, error } = await Promise.race([queryPromise, timeoutPromise]);
+      if (error || !data || data.length === 0) {
+        return null;
+      }
+
+      const numericNums = data
+        .map((r: any) => parseInt(String(r.numero_pedido || ''), 10))
+        .filter((n: number) => !isNaN(n));
+
+      return numericNums.length > 0 ? Math.max(...numericNums) : null;
+    } catch {
+      return null;
+    }
+  },
+
   async saveSale(sale: Sale): Promise<boolean> {
     try {
       const dbRow = mapSaleToDb(sale) as any;
@@ -1111,24 +1160,36 @@ const realDbSupabase = {
       });
       if (error) {
         lastSupabaseError = error;
-        console.error('Erro ao salvar loja no Supabase:', error.message);
+        if (isNetworkFetchError(error)) {
+          console.warn('Supabase temporariamente indisponível ao salvar dados da loja (mantido no cache local).');
+        } else {
+          console.error('Erro ao salvar loja no Supabase:', error.message);
+        }
         return false;
       }
       lastSupabaseError = null;
       return true;
     } catch (e: any) {
       lastSupabaseError = { message: e.message || String(e) };
-      console.error('Falha ao conectar com Supabase ao salvar dados da loja:', e);
+      if (isNetworkFetchError(e)) {
+        console.warn('Falha temporária de rede ao salvar dados da loja no Supabase (mantido no cache local).');
+      } else {
+        console.error('Falha ao conectar com Supabase ao salvar dados da loja:', e);
+      }
       return false;
     }
   },
 
   async fetchStoreInfo(): Promise<StoreInfo | null> {
+    lastStoreInfoFetchNotFound = false;
     try {
       const { data, error } = await supabase.from('oxente_store_info').select('*').eq('key', 'default').single();
       if (error) {
+        if (error.code === 'PGRST116') {
+          lastStoreInfoFetchNotFound = true;
+        }
         lastSupabaseError = error;
-        console.warn('Erro ao carregar dados da loja do Supabase:', error.message);
+        console.warn('Erro ao carregar dados da loja do Supabase:', isNetworkFetchError(error) ? 'Servidor indisponível / timeout' : error.message);
         return null;
       }
       lastSupabaseError = null;
@@ -1648,6 +1709,18 @@ const sandboxDbSupabase = {
   fetchSales: async (): Promise<Sale[] | null> => {
     const cached = localStorage.getItem('oxente_sales');
     return cached ? JSON.parse(cached) : [];
+  },
+
+  fetchLatestOrderNumber: async (): Promise<number | null> => {
+    const cached = localStorage.getItem('oxente_sales');
+    if (!cached) return null;
+    try {
+      const list: Sale[] = JSON.parse(cached);
+      const nums = list.map(s => parseInt(s.numeroPedido || '', 10)).filter(n => !isNaN(n));
+      return nums.length > 0 ? Math.max(...nums) : null;
+    } catch {
+      return null;
+    }
   },
 
   saveSale: async (sale: Sale): Promise<boolean> => {

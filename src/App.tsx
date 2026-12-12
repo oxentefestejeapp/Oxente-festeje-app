@@ -35,7 +35,7 @@ import {
   Landmark
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
-import { supabase, dbSupabase, mapDbToProduct, mapDbToSale, getFormattedSupabaseError, getSupabaseConfig, isUsersTableSupported } from './lib/supabase';
+import { supabase, dbSupabase, mapDbToProduct, mapDbToSale, getFormattedSupabaseError, getSupabaseConfig, isUsersTableSupported, lastStoreInfoFetchNotFound } from './lib/supabase';
 
 import { Header } from './components/Header';
 import { SalesManager } from './components/SalesManager';
@@ -737,6 +737,12 @@ export default function App() {
           return;
         }
 
+        if ((testRes as any).offline) {
+          setSupabaseSyncStatus('error');
+          setSupabaseErrorMsg('Servidor do Supabase temporariamente indisponível. Usando cache local e tentando reconectar automaticamente.');
+          return;
+        }
+
         // Parallel load of remote data
         const fetchedData = await Promise.all([
           dbSupabase.fetchProducts(),
@@ -913,7 +919,7 @@ export default function App() {
           }
           setStoreInfo(dbStore);
           localStorage.setItem('oxente_store_info', JSON.stringify(dbStore));
-        } else if (loadedStoreInfo) {
+        } else if (lastStoreInfoFetchNotFound && loadedStoreInfo) {
           await dbSupabase.saveStoreInfo(loadedStoreInfo);
         }
 
@@ -1340,47 +1346,63 @@ export default function App() {
     };
   }, []);
 
-  // Safe Multi-User Background Polling & Focus-Refocus Sync (Resolves real-time refresh lag)
+  // Safe Multi-User Background Polling & Focus-Refocus Sync (Throttled to protect Supabase from overload; Realtime handles instant updates)
   useEffect(() => {
     let intervalId: any;
+    let isPollingInFlight = false;
+    let lastPollAt = Date.now();
+    let lastHeavyCatalogPollAt = Date.now();
 
-    const pollCloudUpdates = async () => {
+    const pollCloudUpdates = async (force = false) => {
       // Direct prevention: don't call anything if tab is minimized to save API quota
       if (typeof document !== 'undefined' && document.visibilityState !== 'visible') {
         return;
       }
-      
-      // Auto background upload retry of pendingSync sales
+
+      // Prevent overlapping requests and focus-event storms (minimum 45s between background syncs)
+      const nowMs = Date.now();
+      if (isPollingInFlight) return;
+      if (!force && nowMs - lastPollAt < 45000) return;
+      isPollingInFlight = true;
+      lastPollAt = nowMs;
+
       try {
-        const currentSales = salesRef.current;
-        const pendingUploads = currentSales.filter(s => s && s.pendingSync);
-        if (pendingUploads.length > 0) {
-          console.log(`[Sync] Background upload de ${pendingUploads.length} vendas pendentes...`);
-          await Promise.all(pendingUploads.map(async (sale) => {
-            try {
-              const success = await dbSupabase.saveSale(sale);
-              if (success) {
-                console.log(`[Sync] Venda ${sale.id} sincronizada com sucesso.`);
-                setSales((current) => {
-                  const updated = current.map(s => s.id === sale.id ? { ...s, pendingSync: false } : s);
-                  safeSaveSalesToCache(updated);
-                  return updated;
-                });
+        // Auto background upload retry of pendingSync sales
+        try {
+          const currentSales = salesRef.current;
+          const pendingUploads = currentSales.filter(s => s && s.pendingSync);
+          if (pendingUploads.length > 0) {
+            console.log(`[Sync] Background upload de ${pendingUploads.length} vendas pendentes...`);
+            await Promise.all(pendingUploads.map(async (sale) => {
+              try {
+                const success = await dbSupabase.saveSale(sale);
+                if (success) {
+                  console.log(`[Sync] Venda ${sale.id} sincronizada com sucesso.`);
+                  setSales((current) => {
+                    const updated = current.map(s => s.id === sale.id ? { ...s, pendingSync: false } : s);
+                    safeSaveSalesToCache(updated);
+                    return updated;
+                  });
+                }
+              } catch (err) {
+                console.warn(`[Sync] Falha ao tentar sincronizar em background a venda ${sale.id}:`, err);
               }
-            } catch (err) {
-              console.warn(`[Sync] Falha ao tentar sincronizar em background a venda ${sale.id}:`, err);
-            }
-          }));
+            }));
+          }
+        } catch (e) {
+          console.warn('[Sync] Erro no fluxo de upload automático em background:', e);
         }
-      } catch (e) {
-        console.warn('[Sync] Erro no fluxo de upload automático em background:', e);
-      }
-      
-      try {
+
+        // Only re-download heavy products (with base64 images) & storeInfo every 10 minutes or if empty (Realtime keeps them fresh!)
+        const shouldRefreshCatalog = productsRef.current.length === 0 || (nowMs - lastHeavyCatalogPollAt >= 600000);
+        if (shouldRefreshCatalog) {
+          lastHeavyCatalogPollAt = nowMs;
+        }
+
         const [dbProds, dbSaless, dbStore] = await Promise.all([
-          dbSupabase.fetchProducts(),
+          shouldRefreshCatalog ? dbSupabase.fetchProducts() : Promise.resolve(null as Product[] | null),
           dbSupabase.fetchSales(),
-          dbSupabase.fetchStoreInfo()
+          shouldRefreshCatalog ? dbSupabase.fetchStoreInfo() : Promise.resolve(null as StoreInfo | null)
         ]);
 
         if (dbProds) {
@@ -1559,30 +1581,30 @@ export default function App() {
         }
       } catch (e) {
         console.warn('Erro ao sincronizar dados em segundo plano:', e);
+      } finally {
+        isPollingInFlight = false;
       }
     };
 
-    // Poll every 15 seconds when the tab is visible
-    intervalId = setInterval(pollCloudUpdates, 15000);
+    // Fallback poll every 2 minutes when the tab is visible (Supabase Realtime pushes live changes immediately)
+    intervalId = setInterval(() => pollCloudUpdates(false), 120000);
 
-    // Refresh instantly whenever tab is focused/visible again
+    // Refresh when tab becomes visible again (throttled by 45s cooldown inside pollCloudUpdates)
     const handleVisibilityChange = () => {
       if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
-        pollCloudUpdates();
+        pollCloudUpdates(false);
       }
     };
 
     if (typeof document !== 'undefined') {
       document.addEventListener('visibilitychange', handleVisibilityChange);
     }
-    window.addEventListener('focus', pollCloudUpdates);
 
     return () => {
       clearInterval(intervalId);
       if (typeof document !== 'undefined') {
         document.removeEventListener('visibilitychange', handleVisibilityChange);
       }
-      window.removeEventListener('focus', pollCloudUpdates);
     };
   }, []);
 
