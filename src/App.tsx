@@ -101,15 +101,37 @@ export const getWeeklyNonBudgetOrdersCount = (salesList: Sale[]): number => {
   }).length;
 };
 
-export const safeSaveSalesToCache = (salesList: Sale[]): void => {
+let pendingSalesCacheTimer: ReturnType<typeof setTimeout> | null = null;
+let latestSalesForCache: Sale[] | null = null;
+
+const flushSalesCacheToStorage = (): void => {
+  if (!latestSalesForCache) return;
+  const toWrite = latestSalesForCache;
+  latestSalesForCache = null;
   try {
-    localStorage.setItem('oxente_sales', JSON.stringify(salesList));
+    localStorage.setItem('oxente_sales', JSON.stringify(toWrite));
   } catch (err) {
     console.warn('Limite de quota do LocalStorage atingido ao salvar histórico completo. Salvando fatia recente para contingência offline:', err);
     try {
-      localStorage.setItem('oxente_sales', JSON.stringify(salesList.slice(0, 1000)));
+      localStorage.setItem('oxente_sales', JSON.stringify(toWrite.slice(0, 1000)));
     } catch {}
   }
+};
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('pagehide', flushSalesCacheToStorage);
+  window.addEventListener('beforeunload', flushSalesCacheToStorage);
+}
+
+export const safeSaveSalesToCache = (salesList: Sale[]): void => {
+  latestSalesForCache = salesList;
+  if (pendingSalesCacheTimer) {
+    clearTimeout(pendingSalesCacheTimer);
+  }
+  pendingSalesCacheTimer = setTimeout(() => {
+    pendingSalesCacheTimer = null;
+    flushSalesCacheToStorage();
+  }, 450);
 };
 
 export default function App() {

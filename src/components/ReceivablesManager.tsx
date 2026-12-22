@@ -28,6 +28,7 @@ import {
 import { motion } from 'motion/react';
 import { Sale, StoreInfo, Product } from '../types';
 import { Receipt } from './Receipt';
+import { sanitizeMoneyInput, parseMoneyInput } from '../utils/numberInput';
 
 interface ReceivablesManagerProps {
   sales: Sale[];
@@ -792,16 +793,17 @@ export function ReceivablesManager({ sales, storeInfo, onUpdateSale, onNavigateT
                         <span className="absolute left-2.5 top-2.5 text-zinc-500 text-[10px] uppercase font-bold">R$</span>
                         <input
                           type="text"
+                          inputMode="decimal"
                           placeholder="Outro valor..."
                           value={payRemainderInput}
-                          onChange={(e) => setPayRemainderInput(e.target.value.replace(/[^0-9.]/g, ''))}
+                          onChange={(e) => setPayRemainderInput(sanitizeMoneyInput(e.target.value))}
                           className="w-full pl-7 pr-2 py-1.5 bg-black border border-zinc-800 rounded-lg text-xs font-semibold text-zinc-100 placeholder-zinc-650 focus:outline-none focus:border-brand-pink"
                         />
                       </div>
                       <button
                         type="button"
                         onClick={() => {
-                          const val = parseFloat(payRemainderInput);
+                          const val = parseMoneyInput(payRemainderInput);
                           if (!isNaN(val) && val > 0) {
                             handleRecordPartialPayment(val, viewedSale);
                           }

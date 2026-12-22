@@ -42,6 +42,7 @@ import { playAppSound } from '../lib/audio';
 import { supabase } from '../lib/supabase';
 import QRCode from 'qrcode';
 import { getLayoutApprovalUrl } from '../utils/siteUrl';
+import { sanitizeMoneyInput, parseMoneyInput } from '../utils/numberInput';
 
 interface ClosedOrdersManagerProps {
   products: Product[];
@@ -146,7 +147,7 @@ export function ClosedOrdersManager({ products, sales, storeInfo, onUpdateSale, 
       return;
     }
 
-    const valPagoNum = editValorPago.trim() === '' ? editTotal : parseFloat(editValorPago);
+    const valPagoNum = editValorPago.trim() === '' ? editTotal : parseMoneyInput(editValorPago);
     const finalValorPago = isNaN(valPagoNum) ? editTotal : valPagoNum;
     const finalValorFaltante = Math.max(0, editTotal - finalValorPago);
 
@@ -4381,9 +4382,10 @@ ${produtosTexto}`;
                     <input
                       id="edit-paid-amount"
                       type="text"
+                      inputMode="decimal"
                       value={editValorPago}
                       onChange={(e) => {
-                        const val = e.target.value.replace(/[^0-9.]/g, '');
+                        const val = sanitizeMoneyInput(e.target.value);
                         setEditValorPago(val);
                       }}
                       className="w-full px-3 py-2 bg-black border border-zinc-800 rounded-lg focus:outline-none focus:ring-1 focus:ring-brand-pink/50 text-zinc-100 text-sm font-mono font-semibold"
@@ -4397,8 +4399,8 @@ ${produtosTexto}`;
                     </label>
                     <div className="px-3 py-2 bg-black border border-zinc-850 rounded-lg text-sm text-zinc-300 flex items-center h-[38px] font-mono justify-between">
                       <span className="text-zinc-550 text-[10px] select-none uppercase font-bold">Restante:</span>
-                      <span className={`font-bold ${(editTotal - (editValorPago === '' ? editTotal : parseFloat(editValorPago) || 0)) > 0 ? 'text-red-400' : 'text-emerald-500'}`}>
-                        R$ {Math.max(0, editTotal - (editValorPago === '' ? editTotal : parseFloat(editValorPago) || 0)).toFixed(2)}
+                      <span className={`font-bold ${(editTotal - (editValorPago === '' ? editTotal : parseMoneyInput(editValorPago))) > 0 ? 'text-red-400' : 'text-emerald-500'}`}>
+                        R$ {Math.max(0, editTotal - (editValorPago === '' ? editTotal : parseMoneyInput(editValorPago))).toFixed(2)}
                       </span>
                     </div>
                   </div>

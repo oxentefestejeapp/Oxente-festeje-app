@@ -29,6 +29,7 @@ import { Sale, StoreInfo, formatCpfCnpj } from '../types';
 import { WhatsAppNotifier } from './WhatsAppNotifier';
 import { playAppSound } from '../lib/audio';
 import { getOrderTrackingUrl } from '../utils/siteUrl';
+import { sanitizeMoneyInput, parseMoneyInput } from '../utils/numberInput';
 
 interface ReceiptProps {
   sale: Sale;
@@ -1103,9 +1104,10 @@ Instagram: ${storeInfo.instagram || '@oxentefesteje'}
                 <span className="absolute left-3 top-1/2 -translate-y-1/2 text-xs font-bold text-zinc-500 select-none">R$</span>
                 <input
                   type="text"
+                  inputMode="decimal"
                   value={paidValue}
                   onChange={(e) => {
-                    const val = e.target.value.replace(/[^0-9.]/g, '');
+                    const val = sanitizeMoneyInput(e.target.value);
                     setPaidValue(val);
                   }}
                   className="w-full pl-8 pr-3 py-2 bg-black border border-zinc-800 rounded-xl focus:outline-none focus:ring-1 focus:ring-emerald-500 focus:border-emerald-500 text-zinc-100 text-xs font-mono font-bold"
@@ -1113,10 +1115,10 @@ Instagram: ${storeInfo.instagram || '@oxentefesteje'}
                 />
               </div>
               <p className="text-[10px] leading-relaxed font-semibold">
-                {paidValue.trim() === '' || parseFloat(paidValue) >= sale.total ? (
+                {paidValue.trim() === '' || parseMoneyInput(paidValue) >= sale.total ? (
                   <span className="text-emerald-450 font-medium">✓ Pago Integralmente: Pedido será criado como faturado e pago.</span>
                 ) : (
-                  <span className="text-amber-500 font-medium">⚠ Entrada Parcial: Restará saldo devedor de R$ {Math.max(0, sale.total - (parseFloat(paidValue) || 0)).toFixed(2)} e pedido ficará Pendente.</span>
+                  <span className="text-amber-500 font-medium">⚠ Entrada Parcial: Restará saldo devedor de R$ {Math.max(0, sale.total - parseMoneyInput(paidValue)).toFixed(2)} e pedido ficará Pendente.</span>
                 )}
               </p>
             </div>
@@ -1187,7 +1189,7 @@ Instagram: ${storeInfo.instagram || '@oxentefesteje'}
                 type="button"
                 onClick={() => {
                   const total = sale.total;
-                  const valPaid = paidValue.trim() === '' ? total : parseFloat(paidValue);
+                  const valPaid = paidValue.trim() === '' ? total : parseMoneyInput(paidValue);
                   const finalPaid = isNaN(valPaid) ? total : valPaid;
                   const finalRemaining = Math.max(0, total - finalPaid);
 

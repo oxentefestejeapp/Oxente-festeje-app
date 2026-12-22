@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useEffect } from 'react';
+import React, { useState, useMemo, useEffect, useDeferredValue } from 'react';
 import { 
   Bell, 
   Calendar, 
@@ -39,7 +39,8 @@ import {
   ClipboardList,
   ShoppingCart,
   ChevronDown,
-  ChevronUp
+  ChevronUp,
+  Wallet
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { Sale, StoreInfo, Product, findMatchingProduct, detectProductCategoryGroup } from '../types';
@@ -79,6 +80,8 @@ export function RemindersManager({ sales, products = [], storeInfo, onUpdateSale
   const [selectedSaleForReceipt, setSelectedSaleForReceipt] = useState<Sale | null>(null);
   const [filterType, setFilterType] = useState<'todos' | 'pendentes' | 'avisados' | 'concluidos' | 'esquecidos'>('pendentes');
   const [searchQuery, setSearchQuery] = useState('');
+  const deferredSearchQuery = useDeferredValue(searchQuery);
+  const [visibleRemindersCount, setVisibleRemindersCount] = useState<number>(25);
   const [readyId, setReadyId] = useState<string | null>(null);
   const [schedulingSaleId, setSchedulingSaleId] = useState<string | null>(null);
 
@@ -138,6 +141,7 @@ export function RemindersManager({ sales, products = [], storeInfo, onUpdateSale
   const [excludedShoppingKeys, setExcludedShoppingKeys] = useState<string[]>([]);
   const [expandedShoppingProductKey, setExpandedShoppingProductKey] = useState<string | null>(null);
   const [weekPurchaseFilter, setWeekPurchaseFilter] = useState<'todos' | 'falta_comprar' | 'comprados'>('todos');
+  const [weekOnlyWithBalance, setWeekOnlyWithBalance] = useState<boolean>(false);
   const [weeklyCapacityLimit, setWeeklyCapacityLimit] = useState<number>(() => {
     try {
       const saved = localStorage.getItem('oxente_weekly_capacity_limit');
@@ -192,21 +196,122 @@ export function RemindersManager({ sales, products = [], storeInfo, onUpdateSale
     }
   };
 
-  // Referral metrics calculated dynamically based on sales list
+  // O(1) linked-sales index (replaces O(N) full scan per card during render)
+  const salesLinkIndex = useMemo(() => {
+    const byNumber = new Map<string, Sale[]>();
+    const byLinkTarget = new Map<string, Sale[]>();
+    for (let i = 0; i < sales.length; i++) {
+      const s = sales[i];
+      if (s.numeroPedido) {
+        const arr = byNumber.get(s.numeroPedido);
+        if (arr) arr.push(s);
+        else byNumber.set(s.numeroPedido, [s]);
+      }
+      if (s.pedidoVinculoNumero) {
+        const arr = byLinkTarget.get(s.pedidoVinculoNumero);
+        if (arr) arr.push(s);
+        else byLinkTarget.set(s.pedidoVinculoNumero, [s]);
+      }
+    }
+    return { byNumber, byLinkTarget };
+  }, [sales]);
+
+  const getFastLinkedSales = (sale: Sale): Sale[] => {
+    if (!sale.numeroPedido) return [];
+    const result: Sale[] = [];
+    const seen = new Set<string>([sale.id]);
+
+    if (sale.pedidoVinculoNumero) {
+      const targets = salesLinkIndex.byNumber.get(sale.pedidoVinculoNumero);
+      if (targets) {
+        for (let i = 0; i < targets.length; i++) {
+          const item = targets[i];
+          if (!seen.has(item.id)) {
+            seen.add(item.id);
+            result.push(item);
+          }
+        }
+      }
+    }
+
+    const reverseTargets = salesLinkIndex.byLinkTarget.get(sale.numeroPedido);
+    if (reverseTargets) {
+      for (let i = 0; i < reverseTargets.length; i++) {
+        const item = reverseTargets[i];
+        if (!seen.has(item.id)) {
+          seen.add(item.id);
+          result.push(item);
+        }
+      }
+    }
+
+    return result;
+  };
+
+  // Reset pagination whenever reminder filter or date scope changes
+  useEffect(() => {
+    setVisibleRemindersCount(25);
+  }, [
+    filterType,
+    reminderDateMode,
+    reminderWeekOffset,
+    reminderWeekDayFilter,
+    reminderSpecificDate,
+    reminderRangeStart,
+    reminderRangeEnd,
+    deferredSearchQuery
+  ]);
+
+  // Referral metrics calculated dynamically ONLY when viewing the 'indicacao' tab (and in O(N) instead of O(N^2))
   const referralMetrics = useMemo(() => {
+    if (activeSubTab !== 'indicacao' || !isAdmin) {
+      return {
+        indicatorsList: [] as {
+          indicatorName: string;
+          indicatorPhone: string;
+          code: string;
+          referredSales: { friendName: string; saleDate: string; total: number; orderNum: string }[];
+          cashbackEarned: number;
+          originalSale: Sale;
+        }[],
+        totalCompletedReferrals: 0,
+        totalReferredRevenue: 0,
+        totalCashbackEarned: 0
+      };
+    }
+
     const indicatorsMap: {
       [code: string]: {
         indicatorName: string;
         indicatorPhone: string;
         code: string;
         referredSales: { friendName: string; saleDate: string; total: number; orderNum: string }[];
-        cashbackEarned: number; // Storing active discount percentage (e.g. 5, 10, 15) for backward compatibility
+        cashbackEarned: number;
         originalSale: Sale;
       }
     } = {};
 
-    // 1. Initialize codes of all previous orders
+    // Pre-index spent cashback by client name & phone in a single O(N) pass
+    const spentByName = new Map<string, Set<Sale>>();
+    const spentByPhone = new Map<string, Set<Sale>>();
+
+    // 1. Initialize codes of all previous orders + index cashback spending
     sales.forEach(sale => {
+      if (sale.status !== 'Orçamento' && sale.cashbackGasto) {
+        const cleanClient = sale.cliente ? sale.cliente.trim().toLowerCase() : '';
+        const cleanPhone = sale.telefoneCliente ? sale.telefoneCliente.replace(/\D/g, '') : '';
+        if (cleanClient.length >= 3) {
+          let set = spentByName.get(cleanClient);
+          if (!set) { set = new Set(); spentByName.set(cleanClient, set); }
+          set.add(sale);
+        }
+        if (cleanPhone.length >= 8) {
+          let set = spentByPhone.get(cleanPhone);
+          if (!set) { set = new Set(); spentByPhone.set(cleanPhone, set); }
+          set.add(sale);
+        }
+      }
+
       if (!sale.cliente) return;
       const firstName = sale.cliente.trim().split(' ')[0].replace(/[^a-zA-Z]/g, '').toUpperCase();
       const pedNum = sale.numeroPedido || sale.id.substring(sale.id.length - 5).toUpperCase();
@@ -244,23 +349,23 @@ export function RemindersManager({ sales, products = [], storeInfo, onUpdateSale
       }
     });
 
-    // 3. Post-process to calculate spent and available percentage-based coupons for each indicator
+    // 3. Post-process in O(N) using pre-indexed spent maps
     const indicatorsList = Object.values(indicatorsMap).filter(ind => ind.code && ind.indicatorName);
     
     indicatorsList.forEach(ind => {
       const cleanClient = ind.indicatorName.trim().toLowerCase();
       const cleanPhone = ind.indicatorPhone.replace(/\D/g, '');
       
-      // Find indicators' own completed purchases where they used their discount
-      const clientPreviousSales = sales.filter(s => {
-        if (s.status === 'Orçamento') return false;
-        const matchByName = cleanClient.length >= 3 && s.cliente && s.cliente.trim().toLowerCase() === cleanClient;
-        const matchByPhone = cleanPhone.length >= 8 && s.telefoneCliente && s.telefoneCliente.replace(/\D/g, '') === cleanPhone;
-        return matchByName || matchByPhone;
-      });
+      const matchedSpentSales = new Set<Sale>();
+      if (cleanClient.length >= 3) {
+        spentByName.get(cleanClient)?.forEach(s => matchedSpentSales.add(s));
+      }
+      if (cleanPhone.length >= 8) {
+        spentByPhone.get(cleanPhone)?.forEach(s => matchedSpentSales.add(s));
+      }
       
       let totalReferralsSpent = 0;
-      clientPreviousSales.forEach(s => {
+      matchedSpentSales.forEach(s => {
         if (s.cashbackGasto) {
           totalReferralsSpent += (s.cashbackGasto / 5);
         }
@@ -270,19 +375,20 @@ export function RemindersManager({ sales, products = [], storeInfo, onUpdateSale
       const availableReferrals = Math.max(0, totalReferralsEarned - totalReferralsSpent);
       const availableDiscountPercent = Math.min(15, availableReferrals * 5);
       
-      ind.cashbackEarned = availableDiscountPercent; // Store active percentage (0, 5, 10, 15)
+      ind.cashbackEarned = availableDiscountPercent;
     });
 
     return {
       indicatorsList,
       totalCompletedReferrals,
       totalReferredRevenue,
-      totalCashbackEarned: totalCompletedReferrals * 5 // Each completed referral is 5% base value
+      totalCashbackEarned: totalCompletedReferrals * 5
     };
-  }, [sales]);
+  }, [sales, activeSubTab, isAdmin]);
 
-  // Memoized calculations for predictive engine
+  // Memoized calculations for predictive engine (only computed when viewing 'recorrencia' tab)
   const predictiveOpportunities = useMemo(() => {
+    if (activeSubTab !== 'recorrencia' || !isAdmin) return [];
     const opps: any[] = [];
     const today = new Date();
     const currentYear = today.getFullYear();
@@ -341,7 +447,7 @@ export function RemindersManager({ sales, products = [], storeInfo, onUpdateSale
     });
 
     return finalOpps;
-  }, [sales]);
+  }, [sales, activeSubTab, isAdmin]);
 
   // Statistics for the predictive engine
   const predictiveStats = useMemo(() => {
@@ -537,22 +643,73 @@ export function RemindersManager({ sales, products = [], storeInfo, onUpdateSale
     todayStr
   ]);
 
-  // Day-by-day active counts when viewing a week in Lembretes
-  const reminderWeekDayCounts = useMemo(() => {
+  // Financial helper: remaining balance to receive on a closed order
+  const getOrderRemainingAmount = (sale: Sale): number => {
+    if (!sale || sale.status === 'Orçamento' || sale.status === 'Pago total') return 0;
+    const raw =
+      sale.valorFaltante !== undefined
+        ? Number(sale.valorFaltante)
+        : Number(sale.total || 0) - Number(sale.valorPago ?? 0);
+    return isNaN(raw) || raw <= 0 ? 0 : raw;
+  };
+
+  const formatBRL = (value: number) =>
+    new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(value || 0);
+
+  // Day-by-day active counts and remaining receivable when viewing a week in Lembretes
+  const { reminderWeekDayCounts, reminderWeekDayReceivables } = useMemo(() => {
     const counts: Record<string, number> = {};
-    if (reminderDateMode !== 'semana') return counts;
+    const receivables: Record<string, number> = {};
+    if (reminderDateMode !== 'semana') {
+      return { reminderWeekDayCounts: counts, reminderWeekDayReceivables: receivables };
+    }
     sales.forEach(s => {
       if (s.status === 'Orçamento' || !s.dataRetirada) return;
-      if (s.statusProducao === 'Entregue') return;
       if (
         s.dataRetirada >= reminderSelectedWeekBounds.startStr &&
         s.dataRetirada <= reminderSelectedWeekBounds.endStr
       ) {
-        counts[s.dataRetirada] = (counts[s.dataRetirada] || 0) + 1;
+        if (s.statusProducao !== 'Entregue') {
+          counts[s.dataRetirada] = (counts[s.dataRetirada] || 0) + 1;
+        }
+        const rem = getOrderRemainingAmount(s);
+        if (rem > 0) {
+          receivables[s.dataRetirada] = (receivables[s.dataRetirada] || 0) + rem;
+        }
       }
     });
-    return counts;
+    return { reminderWeekDayCounts: counts, reminderWeekDayReceivables: receivables };
   }, [sales, reminderDateMode, reminderSelectedWeekBounds]);
+
+  // Financial summary (remaining to receive) for the active Lembretes period/date
+  const reminderFinancialSummary = useMemo(() => {
+    let totalToReceive = 0;
+    let totalSalesAmount = 0;
+    let ordersWithBalance = 0;
+    let totalOrders = 0;
+
+    sales.forEach(s => {
+      if (s.status === 'Orçamento' || !s.dataRetirada) return;
+      if (!reminderPeriodInfo.matchesDate(s.dataRetirada)) return;
+      totalOrders += 1;
+      const orderTotal = Number(s.total || 0);
+      totalSalesAmount += isNaN(orderTotal) ? 0 : orderTotal;
+      const rem = getOrderRemainingAmount(s);
+      if (rem > 0) {
+        totalToReceive += rem;
+        ordersWithBalance += 1;
+      }
+    });
+
+    const totalReceived = Math.max(0, totalSalesAmount - totalToReceive);
+    return {
+      totalToReceive,
+      totalReceived,
+      totalSalesAmount,
+      ordersWithBalance,
+      totalOrders
+    };
+  }, [sales, reminderPeriodInfo]);
 
   // Helper to safely calculate how many days late an order is
   const getDaysLate = (dateStr: string) => {
@@ -610,8 +767,8 @@ export function RemindersManager({ sales, products = [], storeInfo, onUpdateSale
       result = todaySales.filter(sale => sale.statusProducao !== 'Entregue');
     }
 
-    if (searchQuery.trim()) {
-      const q = searchQuery.trim().toLowerCase();
+    if (deferredSearchQuery.trim()) {
+      const q = deferredSearchQuery.trim().toLowerCase();
       const cleanQ = q.replace(/\D/g, '');
       result = result.filter(sale => {
         const clientMatch = sale.cliente?.toLowerCase().includes(q);
@@ -636,7 +793,7 @@ export function RemindersManager({ sales, products = [], storeInfo, onUpdateSale
       }
       return 0;
     });
-  }, [todaySales, forgottenSales, filterType, sales, reminderPeriodInfo, searchQuery]);
+  }, [todaySales, forgottenSales, filterType, sales, reminderPeriodInfo, deferredSearchQuery]);
 
   // Counts for active reminder scope
   const pendingCount = useMemo(() => {
@@ -820,8 +977,11 @@ export function RemindersManager({ sales, products = [], storeInfo, onUpdateSale
     };
   }, [sales]);
 
-  // All closed orders & budgets scheduled inside activePeriodBounds
+  // All closed orders & budgets scheduled inside activePeriodBounds (only computed when viewing 'semana' tab)
   const { periodClosedSales, periodBudgetCount } = useMemo(() => {
+    if (activeSubTab !== 'semana') {
+      return { periodClosedSales: [] as Sale[], periodBudgetCount: 0 };
+    }
     const closed: Sale[] = [];
     let budgets = 0;
 
@@ -838,16 +998,76 @@ export function RemindersManager({ sales, products = [], storeInfo, onUpdateSale
 
     closed.sort((a, b) => (a.dataRetirada || '').localeCompare(b.dataRetirada || ''));
     return { periodClosedSales: closed, periodBudgetCount: budgets };
-  }, [sales, activePeriodBounds]);
+  }, [sales, activePeriodBounds, activeSubTab]);
 
-  // Daily breakdown inside the selected week
+  // Daily breakdown inside the selected week (orders + remaining amount to receive)
   const weekDaysBreakdown = useMemo(() => {
     if (weekMode !== 'week') return [];
     return activePeriodBounds.days.map(d => {
-      const count = periodClosedSales.filter(s => s.dataRetirada === d.dateStr).length;
-      return { ...d, count };
+      const daySales = periodClosedSales.filter(s => s.dataRetirada === d.dateStr);
+      let pendingReceivable = 0;
+      let pendingReceivableCount = 0;
+      daySales.forEach(s => {
+        const rem = getOrderRemainingAmount(s);
+        if (rem > 0) {
+          pendingReceivable += rem;
+          pendingReceivableCount += 1;
+        }
+      });
+      return {
+        ...d,
+        count: daySales.length,
+        pendingReceivable,
+        pendingReceivableCount
+      };
     });
   }, [weekMode, activePeriodBounds, periodClosedSales]);
+
+  // Financial summary (remaining to receive) for the selected week/period or specific day
+  const weekFinancialSummary = useMemo(() => {
+    const scopedSales = selectedWeekDay
+      ? periodClosedSales.filter(s => s.dataRetirada === selectedWeekDay)
+      : periodClosedSales;
+
+    let totalToReceive = 0;
+    let totalSalesAmount = 0;
+    let ordersWithBalance = 0;
+    let paidOrdersCount = 0;
+
+    scopedSales.forEach(s => {
+      const orderTotal = Number(s.total || 0);
+      totalSalesAmount += isNaN(orderTotal) ? 0 : orderTotal;
+      const rem = getOrderRemainingAmount(s);
+      if (rem > 0) {
+        totalToReceive += rem;
+        ordersWithBalance += 1;
+      } else {
+        paidOrdersCount += 1;
+      }
+    });
+
+    let fullPeriodToReceive = 0;
+    let fullPeriodOrdersWithBalance = 0;
+    periodClosedSales.forEach(s => {
+      const rem = getOrderRemainingAmount(s);
+      if (rem > 0) {
+        fullPeriodToReceive += rem;
+        fullPeriodOrdersWithBalance += 1;
+      }
+    });
+
+    const totalReceived = Math.max(0, totalSalesAmount - totalToReceive);
+    return {
+      totalToReceive,
+      totalReceived,
+      totalSalesAmount,
+      ordersWithBalance,
+      paidOrdersCount,
+      scopedOrdersCount: scopedSales.length,
+      fullPeriodToReceive,
+      fullPeriodOrdersWithBalance
+    };
+  }, [periodClosedSales, selectedWeekDay]);
 
   // Orders filtered by selected day (if any) and status
   const dayAndStatusSales = useMemo(() => {
@@ -1162,6 +1382,7 @@ export function RemindersManager({ sales, products = [], storeInfo, onUpdateSale
     });
 
     const filtered = weeklyFilteredSales.filter(sale => {
+      if (isAdmin && weekOnlyWithBalance && getOrderRemainingAmount(sale) <= 0) return false;
       if (weekPurchaseFilter === 'todos') return true;
       const stats = getSalePurchaseStats(sale);
       if (weekPurchaseFilter === 'falta_comprar') return stats.unpurchasedCount > 0;
@@ -1174,7 +1395,7 @@ export function RemindersManager({ sales, products = [], storeInfo, onUpdateSale
       weekUnpurchasedOrdersCount: unpurchasedCount,
       weekPurchasedOrdersCount: purchasedCount
     };
-  }, [weeklyFilteredSales, weekPurchaseFilter, shoppingListIgnoreAddons, products]);
+  }, [weeklyFilteredSales, weekPurchaseFilter, weekOnlyWithBalance, isAdmin, shoppingListIgnoreAddons, products]);
 
   // Aggregated shopping/production list for the active weekly view (ready to copy & paste to WhatsApp)
   const weeklyShoppingListData = useMemo(() => {
@@ -1951,6 +2172,7 @@ export function RemindersManager({ sales, products = [], storeInfo, onUpdateSale
                     </button>
                     {reminderSelectedWeekBounds.days.map(day => {
                       const count = reminderWeekDayCounts[day.dateStr] || 0;
+                      const dayReceivable = reminderWeekDayReceivables[day.dateStr] || 0;
                       const isSelectedDay = reminderWeekDayFilter === day.dateStr;
                       const isToday = day.dateStr === todayStr;
                       return (
@@ -1984,6 +2206,16 @@ export function RemindersManager({ sales, products = [], storeInfo, onUpdateSale
                           >
                             {count}
                           </span>
+                          {isAdmin && dayReceivable > 0 && (
+                            <span
+                              className={`block mt-0.5 text-[8.5px] font-mono font-extrabold truncate ${
+                                isSelectedDay ? 'text-black/90' : 'text-emerald-400'
+                              }`}
+                              title={`Ainda falta receber ${formatBRL(dayReceivable)} neste dia`}
+                            >
+                              {formatBRL(dayReceivable)}
+                            </span>
+                          )}
                         </button>
                       );
                     })}
@@ -2067,6 +2299,42 @@ export function RemindersManager({ sales, products = [], storeInfo, onUpdateSale
                       className="bg-zinc-900 border border-zinc-700 rounded-lg px-2.5 py-1.5 text-xs font-bold text-zinc-100 focus:outline-none focus:border-brand-pink"
                     />
                   </label>
+                </div>
+              )}
+
+              {/* Compact Receivable Summary for the Selected Lembretes Date / Week (Admin Only) */}
+              {isAdmin && (
+                <div className="bg-emerald-950/20 border border-emerald-500/25 rounded-xl px-3.5 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                  <div className="flex items-center gap-2.5">
+                    <div className="h-8 w-8 rounded-lg bg-emerald-500/15 border border-emerald-500/30 flex items-center justify-center text-emerald-400 shrink-0">
+                      <Wallet className="h-4 w-4" />
+                    </div>
+                    <div>
+                      <span className="text-[9.5px] font-black uppercase tracking-wider text-emerald-400 block">
+                        Ainda a Receber neste período
+                      </span>
+                      <div className="flex items-baseline gap-2 flex-wrap">
+                        <span className="text-base font-black font-mono text-emerald-300">
+                          {formatBRL(reminderFinancialSummary.totalToReceive)}
+                        </span>
+                        <span className="text-[10.5px] text-zinc-400">
+                          {reminderFinancialSummary.ordersWithBalance > 0
+                            ? `em ${reminderFinancialSummary.ordersWithBalance} ${reminderFinancialSummary.ordersWithBalance === 1 ? 'pedido com saldo em aberto' : 'pedidos com saldo em aberto'}`
+                            : 'Todos os pedidos do período estão quitados'}
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-3 text-[10.5px] flex-wrap sm:justify-end">
+                    <div className="bg-zinc-950/70 border border-zinc-800 rounded-lg px-2.5 py-1">
+                      <span className="text-zinc-500 font-bold mr-1.5">Já recebido:</span>
+                      <span className="font-mono font-black text-zinc-200">{formatBRL(reminderFinancialSummary.totalReceived)}</span>
+                    </div>
+                    <div className="bg-zinc-950/70 border border-zinc-800 rounded-lg px-2.5 py-1">
+                      <span className="text-zinc-500 font-bold mr-1.5">Total pedidos:</span>
+                      <span className="font-mono font-black text-zinc-200">{formatBRL(reminderFinancialSummary.totalSalesAmount)}</span>
+                    </div>
+                  </div>
                 </div>
               )}
             </div>
@@ -2238,67 +2506,43 @@ export function RemindersManager({ sales, products = [], storeInfo, onUpdateSale
             </div>
           </div>
 
-          {/* List of today's reminders */}
+          {/* List of today's reminders (paginated for fast rendering) */}
           <div className="space-y-4">
-            {filteredSales.map((sale) => {
+            {filteredSales.slice(0, visibleRemindersCount).map((sale) => {
               const isPending = sale.statusProducao !== 'Entregue';
               const isReadyForPickup = sale.statusProducao === 'Pronto para Retirada';
-              const linkedSales = getLinkedSales(sale, sales);
+              const linkedSales = getFastLinkedSales(sale);
               const unreadyLinkedSales = linkedSales.filter(s => s.statusProducao === 'Agendado' || s.statusProducao === 'Em Produção');
               const isLinkedBlocked = unreadyLinkedSales.length > 0 && !unlockedLinkedOrderIds.includes(sale.id);
               const isManuallyUnlocked = unreadyLinkedSales.length > 0 && unlockedLinkedOrderIds.includes(sale.id);
               
               return (
-                <motion.div 
+                <div
                   key={sale.id}
-                  layout
-                  initial={{ opacity: 0, y: 15 }}
-                  animate={{ opacity: 1, y: 0 }}
-                  transition={{ duration: 0.35 }}
-                  className={`border rounded-2xl p-5 transition-all duration-300 relative overflow-hidden flex flex-col md:flex-row items-start md:items-center justify-between gap-5 ${
+                  className={`border rounded-2xl p-5 transition-colors duration-200 relative overflow-hidden flex flex-col md:flex-row items-start md:items-center justify-between gap-5 ${
                     sale.bloqueadoLembrete
-                      ? 'border-red-500/35 bg-red-955/15 hover:border-red-500/50 shadow-[0_0_15px_rgba(239,68,68,0.06)]'
+                      ? 'border-red-500/35 bg-red-955/15 hover:border-red-500/50'
                       : isLinkedBlocked
-                        ? 'border-sky-550/30 bg-sky-955/5 hover:border-sky-500/45 shadow-[0_0_15px_rgba(56,189,248,0.04)]'
+                        ? 'border-sky-550/30 bg-sky-955/5 hover:border-sky-500/45'
                         : isManuallyUnlocked
-                          ? 'border-amber-500/35 bg-amber-955/10 hover:border-amber-500/50 shadow-[0_0_15px_rgba(245,158,11,0.06)]'
+                          ? 'border-amber-500/35 bg-amber-955/10 hover:border-amber-500/50'
                           : isReadyForPickup
-                            ? 'border-emerald-500/35 bg-emerald-950/15 hover:border-emerald-500/50 shadow-[0_0_15px_rgba(16,185,129,0.06)]'
+                            ? 'border-emerald-500/35 bg-emerald-950/15 hover:border-emerald-500/50'
                             : isPending 
                               ? 'border-zinc-800 bg-zinc-900/40 hover:border-zinc-750' 
                               : 'border-zinc-900 bg-zinc-950/30 opacity-65'
                   }`}
                 >
                   {/* Absolute Green Overlay celebration when readyId is active */}
-                  <AnimatePresence>
-                    {readyId === sale.id && (
-                      <motion.div
-                        initial={{ opacity: 0 }}
-                        animate={{ opacity: [0, 1, 1, 0] }}
-                        exit={{ opacity: 0 }}
-                        transition={{ duration: 2.5, times: [0, 0.1, 0.85, 1] }}
-                        className="absolute inset-0 bg-emerald-950/80 border-2 border-emerald-500 rounded-2xl pointer-events-none flex flex-col items-center justify-center z-[15] backdrop-blur-[1.5px]"
-                      >
-                        <div className="absolute inset-0 bg-radial from-emerald-500/20 to-transparent pointer-events-none" />
-                        <motion.div 
-                          initial={{ scale: 0.7, y: -10 }}
-                          animate={{ scale: 1, y: 0 }}
-                          transition={{ type: 'spring', damping: 15 }}
-                          className="bg-emerald-500 text-black font-extrabold rounded-2xl px-5 py-3 shadow-[0_0_20px_rgba(16,185,129,0.4)] flex flex-col items-center gap-1.5"
-                        >
-                          <motion.span 
-                            animate={{ scale: [1, 1.25, 1] }}
-                            transition={{ repeat: Infinity, duration: 1 }}
-                            className="text-xl"
-                          >
-                            ✅
-                          </motion.span>
-                          <span className="uppercase tracking-wider text-[11px] font-black">Pedido Pronto!</span>
-                          <span className="text-[9px] opacity-85 font-medium">Contatando cliente...</span>
-                        </motion.div>
-                      </motion.div>
-                    )}
-                  </AnimatePresence>
+                  {readyId === sale.id && (
+                    <div className="absolute inset-0 bg-emerald-950/80 border-2 border-emerald-500 rounded-2xl pointer-events-none flex flex-col items-center justify-center z-[15]">
+                      <div className="bg-emerald-500 text-black font-extrabold rounded-2xl px-5 py-3 shadow-lg flex flex-col items-center gap-1.5">
+                        <span className="text-xl">✅</span>
+                        <span className="uppercase tracking-wider text-[11px] font-black">Pedido Pronto!</span>
+                        <span className="text-[9px] opacity-85 font-medium">Contatando cliente...</span>
+                      </div>
+                    </div>
+                  )}
 
                   <div className="space-y-3 flex-1 min-w-0">
                     
@@ -2885,9 +3129,34 @@ export function RemindersManager({ sales, products = [], storeInfo, onUpdateSale
                     )}
                   </div>
 
-                </motion.div>
+                </div>
               );
             })}
+
+            {filteredSales.length > visibleRemindersCount && (
+              <div className="flex flex-wrap items-center justify-center gap-2 pt-2 no-print">
+                <button
+                  type="button"
+                  onClick={() => {
+                    playAppSound('click');
+                    setVisibleRemindersCount(prev => prev + 25);
+                  }}
+                  className="px-4 py-2 rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-zinc-200 text-xs font-bold transition-colors cursor-pointer"
+                >
+                  Carregar mais 25 pedidos (mostrando {visibleRemindersCount} de {filteredSales.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    playAppSound('click');
+                    setVisibleRemindersCount(filteredSales.length);
+                  }}
+                  className="px-3.5 py-2 rounded-xl bg-zinc-950 hover:bg-zinc-900 border border-zinc-800 text-zinc-400 hover:text-zinc-200 text-xs font-bold transition-colors cursor-pointer"
+                >
+                  Mostrar todos ({filteredSales.length})
+                </button>
+              </div>
+            )}
 
             {filteredSales.length === 0 && (
               <div className="py-12 text-center bg-black/10 border border-dashed border-zinc-850 rounded-2xl flex flex-col items-center justify-center space-y-2.5">
@@ -3024,7 +3293,7 @@ export function RemindersManager({ sales, products = [], storeInfo, onUpdateSale
           <div className="space-y-3">
             {tomorrowSales.map((sale) => {
               const isPending = sale.statusProducao !== 'Entregue';
-              const linkedSales = getLinkedSales(sale, sales);
+              const linkedSales = getFastLinkedSales(sale);
               const unreadyLinkedSales = linkedSales.filter(s => s.statusProducao === 'Agendado' || s.statusProducao === 'Em Produção');
               const isLinkedBlocked = unreadyLinkedSales.length > 0 && !unlockedLinkedOrderIds.includes(sale.id);
               const isManuallyUnlocked = unreadyLinkedSales.length > 0 && unlockedLinkedOrderIds.includes(sale.id);
@@ -3469,6 +3738,26 @@ export function RemindersManager({ sales, products = [], storeInfo, onUpdateSale
                             {day.count === 1 ? 'pedido' : 'pedidos'}
                           </span>
                         </div>
+                        {isAdmin && (
+                          <div className="mt-1 pt-1 border-t border-zinc-800/70">
+                            {day.pendingReceivable > 0 ? (
+                              <span
+                                className="text-[10px] font-mono font-black text-emerald-400 block truncate"
+                                title={`Ainda falta receber ${formatBRL(day.pendingReceivable)} em ${day.pendingReceivableCount} ${day.pendingReceivableCount === 1 ? 'pedido' : 'pedidos'}`}
+                              >
+                                Receber {formatBRL(day.pendingReceivable)}
+                              </span>
+                            ) : day.count > 0 ? (
+                              <span className="text-[9.5px] font-bold text-zinc-500 block">
+                                ✓ Tudo quitado
+                              </span>
+                            ) : (
+                              <span className="text-[9.5px] font-mono text-zinc-700 block">
+                                —
+                              </span>
+                            )}
+                          </div>
+                        )}
                       </button>
                     );
                   })}
@@ -3476,6 +3765,114 @@ export function RemindersManager({ sales, products = [], storeInfo, onUpdateSale
               </div>
             )}
           </div>
+
+          {/* Financial Receivable Summary Card (reacts to selected Week, Custom Period, or Clicked Day - Admin Only) */}
+          {isAdmin && (
+            <div className="bg-gradient-to-br from-emerald-950/35 via-zinc-900/90 to-zinc-900 border border-emerald-500/30 rounded-2xl p-5 shadow-md space-y-4">
+              <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
+                <div className="flex items-start gap-3.5">
+                  <div className="h-12 w-12 rounded-xl bg-emerald-500/15 border border-emerald-500/30 flex items-center justify-center text-emerald-400 shrink-0">
+                    <Wallet className="h-6 w-6" />
+                  </div>
+                  <div>
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="text-[10px] font-black uppercase tracking-widest text-emerald-400">
+                        {selectedWeekDay
+                          ? `Ainda a Receber — ${getWeekdayPt(selectedWeekDay)} (${formatLocalDate(selectedWeekDay)})`
+                          : weekMode === 'custom'
+                            ? `Ainda a Receber — Período (${activePeriodBounds.label})`
+                            : `Ainda a Receber na Semana (${activePeriodBounds.label})`}
+                      </span>
+                      {selectedWeekDay && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            playAppSound('click');
+                            setSelectedWeekDay(null);
+                          }}
+                          className="text-[10px] font-bold text-sky-400 hover:underline cursor-pointer"
+                        >
+                          Ver semana inteira
+                        </button>
+                      )}
+                    </div>
+                    <div className="flex items-baseline gap-3 flex-wrap mt-0.5">
+                      <span className="text-2xl sm:text-3xl font-black font-mono text-emerald-300 tracking-tight">
+                        {formatBRL(weekFinancialSummary.totalToReceive)}
+                      </span>
+                      <span className="text-xs font-bold text-zinc-400">
+                        {weekFinancialSummary.ordersWithBalance > 0
+                          ? `em ${weekFinancialSummary.ordersWithBalance} ${weekFinancialSummary.ordersWithBalance === 1 ? 'pedido com saldo em aberto' : 'pedidos com saldo em aberto'}`
+                          : 'Nenhum saldo pendente neste filtro!'}
+                      </span>
+                    </div>
+                    {selectedWeekDay && (
+                      <p className="text-[11px] text-zinc-400 mt-1">
+                        Total ainda a receber na semana inteira:{' '}
+                        <strong className="text-emerald-300 font-mono">
+                          {formatBRL(weekFinancialSummary.fullPeriodToReceive)}
+                        </strong>{' '}
+                        ({weekFinancialSummary.fullPeriodOrdersWithBalance}{' '}
+                        {weekFinancialSummary.fullPeriodOrdersWithBalance === 1 ? 'pedido' : 'pedidos'})
+                      </p>
+                    )}
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2 self-start md:self-center">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      playAppSound('click');
+                      setWeekOnlyWithBalance(prev => !prev);
+                    }}
+                    className={`px-3.5 py-2 rounded-xl text-xs font-black transition-all cursor-pointer border flex items-center gap-1.5 ${
+                      weekOnlyWithBalance
+                        ? 'bg-emerald-500 text-black border-emerald-400 shadow-md shadow-emerald-950/50'
+                        : 'bg-emerald-500/15 hover:bg-emerald-500/25 border-emerald-500/40 text-emerald-300'
+                    }`}
+                  >
+                    <Wallet className="h-3.5 w-3.5" />
+                    <span>
+                      {weekOnlyWithBalance
+                        ? `Mostrando só a receber (${weekFinancialSummary.ordersWithBalance})`
+                        : `Ver só pedidos a receber (${weekFinancialSummary.ordersWithBalance})`}
+                    </span>
+                  </button>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 pt-1">
+                <div className="bg-zinc-950/75 border border-emerald-500/20 rounded-xl p-3">
+                  <span className="text-[9.5px] font-bold uppercase text-emerald-400/80 block">
+                    Falta Receber {selectedWeekDay ? 'no Dia' : 'no Período'}
+                  </span>
+                  <span className="text-base font-black font-mono text-emerald-300">
+                    {formatBRL(weekFinancialSummary.totalToReceive)}
+                  </span>
+                </div>
+                <div className="bg-zinc-950/75 border border-zinc-850 rounded-xl p-3">
+                  <span className="text-[9.5px] font-bold uppercase text-sky-400/80 block">
+                    Já Recebido (Sinais + Quitados)
+                  </span>
+                  <span className="text-base font-black font-mono text-sky-300">
+                    {formatBRL(weekFinancialSummary.totalReceived)}
+                  </span>
+                </div>
+                <div className="bg-zinc-950/75 border border-zinc-850 rounded-xl p-3">
+                  <span className="text-[9.5px] font-bold uppercase text-zinc-400 block">
+                    Valor Total ({weekFinancialSummary.scopedOrdersCount} {weekFinancialSummary.scopedOrdersCount === 1 ? 'pedido' : 'pedidos'})
+                  </span>
+                  <span className="text-base font-black font-mono text-zinc-100">
+                    {formatBRL(weekFinancialSummary.totalSalesAmount)}{' '}
+                    <span className="text-[10px] font-normal text-zinc-500">
+                      ({weekFinancialSummary.paidOrdersCount} {weekFinancialSummary.paidOrdersCount === 1 ? 'quitado' : 'quitados'})
+                    </span>
+                  </span>
+                </div>
+              </div>
+            </div>
+          )}
 
           {/* Weekly Production Capacity Meter Card */}
           {(() => {
@@ -3656,7 +4053,7 @@ export function RemindersManager({ sales, products = [], storeInfo, onUpdateSale
                   </button>
                 )}
 
-                {(selectedCategoryFilter !== 'Todos' || selectedSpecificProduct || weekSearchQuery || selectedWeekDay || weekStatusFilter !== 'todos') && (
+                {(selectedCategoryFilter !== 'Todos' || selectedSpecificProduct || weekSearchQuery || selectedWeekDay || weekStatusFilter !== 'todos' || weekOnlyWithBalance) && (
                   <button
                     type="button"
                     onClick={() => {
@@ -3666,6 +4063,7 @@ export function RemindersManager({ sales, products = [], storeInfo, onUpdateSale
                       setWeekSearchQuery('');
                       setSelectedWeekDay(null);
                       setWeekStatusFilter('todos');
+                      setWeekOnlyWithBalance(false);
                     }}
                     className="px-3 py-1.5 bg-zinc-950 hover:bg-zinc-800 border border-zinc-700 text-zinc-300 rounded-lg text-[10.5px] font-bold flex items-center gap-1.5 cursor-pointer"
                   >

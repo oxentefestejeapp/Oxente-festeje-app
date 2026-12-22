@@ -14,6 +14,7 @@ import { WhatsAppNotifier } from './WhatsAppNotifier';
 import { playAppSound, getIsAudioMuted, setAudioMuted } from '../lib/audio';
 import { dbSupabase } from '../lib/supabase';
 import { getOrderTrackingUrl } from '../utils/siteUrl';
+import { sanitizeMoneyInput, parseMoneyInput } from '../utils/numberInput';
 
 interface SalesManagerProps {
   products: Product[];
@@ -1070,7 +1071,7 @@ export function SalesManager({ products, sales, storeInfo, onRecordSale, onUpdat
       };
     });
 
-    const valPagoNum = valorPagoInput.trim() === '' ? 0 : parseFloat(valorPagoInput);
+    const valPagoNum = valorPagoInput.trim() === '' ? 0 : parseMoneyInput(valorPagoInput);
     const finalValorPago = registroTipo === 'Orçamento' ? 0 : (isNaN(valPagoNum) ? 0 : valPagoNum);
     const finalValorFaltante = registroTipo === 'Orçamento' ? totalVenda : Math.max(0, totalVenda - finalValorPago);
 
@@ -1243,7 +1244,7 @@ export function SalesManager({ products, sales, storeInfo, onRecordSale, onUpdat
     const isBudget = editingSale.status === 'Orçamento' && !editConvertToOrder;
 
     const isScheduledDelivery = !isBudget && editStatusProducao === 'Agendado para Entrega';
-    const valPagoNum = isBudget ? 0 : (isScheduledDelivery ? editTotal : (editValorPago.trim() === '' ? editTotal : parseFloat(editValorPago)));
+    const valPagoNum = isBudget ? 0 : (isScheduledDelivery ? editTotal : (editValorPago.trim() === '' ? editTotal : parseMoneyInput(editValorPago)));
     const finalValorPago = isBudget ? 0 : (isNaN(valPagoNum) ? editTotal : valPagoNum);
     const finalValorFaltante = isBudget ? editTotal : (isScheduledDelivery ? 0 : Math.max(0, editTotal - finalValorPago));
 
@@ -2866,14 +2867,15 @@ Muito obrigado pela preferência! Oxente Festeje 🎈
                 <input
                   id="sale-paid-amount"
                   type="text"
+                  inputMode="decimal"
                   value={valorPagoInput}
                   onChange={(e) => {
-                    // Allow numbers and decimal points only
-                    const val = e.target.value.replace(/[^0-9.]/g, '');
+                    // Allow numbers with either comma or dot as decimal separator
+                    const val = sanitizeMoneyInput(e.target.value);
                     setValorPagoInput(val);
                   }}
                   className="w-full px-3 py-2 bg-black border border-zinc-800 rounded-lg focus:outline-none focus:ring-1 focus:ring-brand-pink/50 text-zinc-100 text-sm"
-                  placeholder={registroTipo === 'Orçamento' ? 'Não aplicável para orçamento' : 'Ex: 50.00 ou 0 se nada pago'}
+                  placeholder={registroTipo === 'Orçamento' ? 'Não aplicável para orçamento' : 'Ex: 50,00 ou 0 se nada pago'}
                 />
               </div>
 
@@ -2883,8 +2885,8 @@ Muito obrigado pela preferência! Oxente Festeje 🎈
                 </label>
                 <div className="px-3 py-2 bg-black border border-zinc-850 rounded-lg text-sm text-zinc-300 flex items-center h-[38px] font-mono justify-between">
                   <span className="text-zinc-550 text-[11px] select-none uppercase">A Pagar:</span>
-                  <span className={`font-bold ${(totalVenda - (valorPagoInput === '' ? 0 : parseFloat(valorPagoInput) || 0)) > 0 ? 'text-red-400' : 'text-emerald-500'}`}>
-                    R$ {Math.max(0, totalVenda - (valorPagoInput === '' ? 0 : parseFloat(valorPagoInput) || 0)).toFixed(2)}
+                  <span className={`font-bold ${(totalVenda - (valorPagoInput === '' ? 0 : parseMoneyInput(valorPagoInput))) > 0 ? 'text-red-400' : 'text-emerald-500'}`}>
+                    R$ {Math.max(0, totalVenda - (valorPagoInput === '' ? 0 : parseMoneyInput(valorPagoInput))).toFixed(2)}
                   </span>
                 </div>
               </div>
@@ -4463,9 +4465,10 @@ Muito obrigado pela preferência! Oxente Festeje 🎈
                       <input
                         id="edit-paid-amount"
                         type="text"
+                        inputMode="decimal"
                         value={editValorPago}
                         onChange={(e) => {
-                          const val = e.target.value.replace(/[^0-9.]/g, '');
+                          const val = sanitizeMoneyInput(e.target.value);
                           setEditValorPago(val);
                         }}
                         className="w-full px-3 py-2 bg-black border border-zinc-800 rounded-lg focus:outline-none focus:ring-1 focus:ring-brand-pink/50 text-zinc-100 text-sm font-mono font-semibold"
@@ -4479,8 +4482,8 @@ Muito obrigado pela preferência! Oxente Festeje 🎈
                       </label>
                       <div className="px-3 py-2 bg-black border border-zinc-850 rounded-lg text-sm text-zinc-300 flex items-center h-[38px] font-mono justify-between font-medium">
                         <span className="text-zinc-550 text-[10px] select-none uppercase font-bold">Restante:</span>
-                        <span className={`font-bold ${(editTotal - (editValorPago === '' ? editTotal : parseFloat(editValorPago) || 0)) > 0 ? 'text-red-400' : 'text-emerald-500'}`}>
-                          R$ {Math.max(0, editTotal - (editValorPago === '' ? editTotal : parseFloat(editValorPago) || 0)).toFixed(2)}
+                        <span className={`font-bold ${(editTotal - (editValorPago === '' ? editTotal : parseMoneyInput(editValorPago))) > 0 ? 'text-red-400' : 'text-emerald-500'}`}>
+                          R$ {Math.max(0, editTotal - (editValorPago === '' ? editTotal : parseMoneyInput(editValorPago))).toFixed(2)}
                         </span>
                       </div>
                     </div>
