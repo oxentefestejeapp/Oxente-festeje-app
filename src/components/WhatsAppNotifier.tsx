@@ -3,6 +3,7 @@ import { MessageSquare, X, Send, Phone, Hash, User, ExternalLink, Check, RotateC
 import { motion, AnimatePresence } from 'motion/react';
 import { Sale, StoreInfo } from '../types';
 import { playAppSound } from '../lib/audio';
+import { formatPhoneInput, formatWhatsAppPhone } from '../utils/phoneInput';
 
 interface WhatsAppNotifierProps {
   sale: Sale | null;
@@ -96,13 +97,7 @@ Sábados de 8:30h às 12h
   };
 
   const getWhatsAppLink = () => {
-    const cleanPhone = phone.replace(/\D/g, '');
-    let finalPhone = cleanPhone;
-    if (cleanPhone.length > 0) {
-      if (!cleanPhone.startsWith('55') && (cleanPhone.length === 10 || cleanPhone.length === 11)) {
-        finalPhone = `55${cleanPhone}`;
-      }
-    }
+    const finalPhone = formatWhatsAppPhone(phone);
     const encodedText = encodeURIComponent(getRawMessageText());
     // Use the official whatsapp:// custom protocol to launch the WhatsApp Desktop application directly
     return `whatsapp://send?phone=${finalPhone}&text=${encodedText}`;
@@ -250,24 +245,9 @@ Sábados de 8:30h às 12h
                       id="wa-phone"
                       type="tel"
                       value={phone}
-                      onChange={(e) => {
-                        const val = e.target.value.replace(/\D/g, '');
-                        let formatted = val;
-                        if (val.length > 0) {
-                          if (val.length <= 2) {
-                            formatted = `(${val}`;
-                          } else if (val.length <= 6) {
-                            formatted = `(${val.substring(0, 2)}) ${val.substring(2)}`;
-                          } else if (val.length <= 10) {
-                            formatted = `(${val.substring(0, 2)}) ${val.substring(2, 6)}-${val.substring(6)}`;
-                          } else {
-                            formatted = `(${val.substring(0, 2)}) ${val.substring(2, 7)}-${val.substring(7, 11)}`;
-                          }
-                        }
-                        setPhone(formatted);
-                      }}
+                      onChange={(e) => setPhone(formatPhoneInput(e.target.value))}
                       className="w-full px-3 py-2 bg-black border border-zinc-800 rounded-lg focus:outline-none focus:ring-1 focus:ring-brand-pink/50 text-zinc-100 text-xs font-mono"
-                      placeholder="Ex: (83) 98885-9302"
+                      placeholder="Ex: (83) 98885-9302 ou +351 914 006 432"
                       required
                     />
                   </div>

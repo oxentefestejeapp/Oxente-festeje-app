@@ -29,6 +29,7 @@ import { motion } from 'motion/react';
 import { Sale, StoreInfo, Product } from '../types';
 import { Receipt } from './Receipt';
 import { sanitizeMoneyInput, parseMoneyInput } from '../utils/numberInput';
+import { formatWhatsAppPhone } from '../utils/phoneInput';
 
 interface ReceivablesManagerProps {
   sales: Sale[];
@@ -259,12 +260,9 @@ export function ReceivablesManager({ sales, storeInfo, onUpdateSale, onNavigateT
     const fullText = `${greeting}\n\n${messageBody}\n\n${balanceDetail}\n\n${pixPrompt}`;
     const encodedText = encodeURIComponent(fullText);
     
-    // Format Telephone with Brazil Prefix (55)
-    let rawPhone = sale.telefoneCliente ? sale.telefoneCliente.replace(/\D/g, '') : '';
+    // Format telephone preserving international DDI or applying Brazil prefix (55)
+    const rawPhone = formatWhatsAppPhone(sale.telefoneCliente);
     if (rawPhone) {
-      if (rawPhone.length <= 11) {
-        rawPhone = '55' + rawPhone;
-      }
       const waUrl = `https://wa.me/${rawPhone}?text=${encodedText}`;
       window.open(waUrl, '_blank', 'referrerPolicy=no-referrer');
     } else {

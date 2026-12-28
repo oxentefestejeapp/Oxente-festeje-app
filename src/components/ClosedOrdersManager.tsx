@@ -43,6 +43,7 @@ import { supabase } from '../lib/supabase';
 import QRCode from 'qrcode';
 import { getLayoutApprovalUrl } from '../utils/siteUrl';
 import { sanitizeMoneyInput, parseMoneyInput } from '../utils/numberInput';
+import { formatPhoneInput, formatWhatsAppPhone } from '../utils/phoneInput';
 
 interface ClosedOrdersManagerProps {
   products: Product[];
@@ -358,15 +359,9 @@ export function ClosedOrdersManager({ products, sales, storeInfo, onUpdateSale, 
     }
   };
 
-  // Formata o número para padrão internacional do WhatsApp (55 + DDD + dígitos)
+  // Formata o número para padrão internacional do WhatsApp (preservando DDI estrangeiro ou aplicando 55 para números BR)
   const formatWhatsappNumber = (phoneStr?: string): string => {
-    if (!phoneStr) return '';
-    let digits = phoneStr.replace(/\D/g, '');
-    if (!digits) return '';
-    if (digits.length <= 11 && !digits.startsWith('55')) {
-      digits = `55${digits}`;
-    }
-    return digits;
+    return formatWhatsAppPhone(phoneStr);
   };
 
   // Gera a mensagem de aprovação de arte contendo confirmação de layout, cores e ortografia
@@ -4216,20 +4211,9 @@ ${produtosTexto}`;
                       id="edit-phone"
                       type="tel"
                       value={editTelefone}
-                      onChange={(e) => {
-                        const raw = e.target.value.replace(/\D/g, '');
-                        // Simple formatting
-                        let formatted = raw;
-                        if (raw.length > 2) {
-                          formatted = `(${raw.slice(0, 2)}) ` + raw.slice(2);
-                        }
-                        if (raw.length > 7) {
-                          formatted = `(${raw.slice(0, 2)}) ${raw.slice(2, 7)}-${raw.slice(7, 11)}`;
-                        }
-                        setEditTelefone(formatted);
-                      }}
+                      onChange={(e) => setEditTelefone(formatPhoneInput(e.target.value))}
                       className="w-full px-3 py-2 bg-black border border-zinc-800 rounded-lg focus:outline-none focus:ring-1 focus:ring-brand-pink/50 text-zinc-100 text-sm"
-                      placeholder="(DD) 90000-0000"
+                      placeholder="Ex: (83) 98885-9302 ou +351 914 006 432"
                     />
                   </div>
                 </div>

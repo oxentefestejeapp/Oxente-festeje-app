@@ -10,6 +10,7 @@ import { Sale, PaymentMethod, StoreInfo, Product } from '../types';
 import { Receipt } from './Receipt';
 import { playAppSound } from '../lib/audio';
 import { isSpeechRecognitionSupported, cleanVoiceSearchTranscript } from '../utils/voiceSearch';
+import { formatWhatsAppPhone } from '../utils/phoneInput';
 
 interface DeliveryManagerProps {
   products: Product[];
@@ -354,13 +355,8 @@ export function DeliveryManager({ products, sales, storeInfo, onUpdateSale, pres
   const sendWhatsAppDeliveryMessage = (sale: Sale) => {
     if (!sale.telefoneCliente) return;
 
-    const cleanPhone = sale.telefoneCliente.replace(/\D/g, '');
-    let finalPhone = cleanPhone;
-    if (cleanPhone.length > 0) {
-      if (!cleanPhone.startsWith('55') && (cleanPhone.length === 10 || cleanPhone.length === 11)) {
-        finalPhone = `55${cleanPhone}`;
-      }
-    }
+    const finalPhone = formatWhatsAppPhone(sale.telefoneCliente);
+    if (!finalPhone) return;
 
     const orderNum = sale.numeroPedido || sale.id.substring(0, 5).toUpperCase();
     const clientName = sale.cliente || 'Consumidor';

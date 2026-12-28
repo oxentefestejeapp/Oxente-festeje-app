@@ -15,6 +15,7 @@ import { playAppSound, getIsAudioMuted, setAudioMuted } from '../lib/audio';
 import { dbSupabase } from '../lib/supabase';
 import { getOrderTrackingUrl } from '../utils/siteUrl';
 import { sanitizeMoneyInput, parseMoneyInput } from '../utils/numberInput';
+import { formatPhoneInput, formatWhatsAppPhone } from '../utils/phoneInput';
 
 interface SalesManagerProps {
   products: Product[];
@@ -1477,13 +1478,7 @@ export function SalesManager({ products, sales, storeInfo, onRecordSale, onUpdat
   };
 
   const handleSendPedidoAnotado = useCallback((sale: Sale) => {
-    const cleanPhone = (sale.telefoneCliente || '').replace(/\D/g, '');
-    let finalPhone = cleanPhone;
-    if (cleanPhone.length > 0) {
-      if (!cleanPhone.startsWith('55') && (cleanPhone.length === 10 || cleanPhone.length === 11)) {
-        finalPhone = `55${cleanPhone}`;
-      }
-    }
+    const finalPhone = formatWhatsAppPhone(sale.telefoneCliente);
 
     const orderNum = sale.numeroPedido ? `#${sale.numeroPedido}` : 'Não informado';
     const valorPago = (sale.valorPago !== undefined ? sale.valorPago : sale.total);
@@ -1769,11 +1764,7 @@ Muito obrigado pela preferência! Oxente Festeje 🎈
                   </button>
                   <a
                     href={`https://api.whatsapp.com/send?phone=${encodeURIComponent(
-                      referralNotificationInfo.indicatorPhone.replace(/\D/g, '').length > 0
-                        ? (referralNotificationInfo.indicatorPhone.replace(/\D/g, '').startsWith('55')
-                            ? `+${referralNotificationInfo.indicatorPhone.replace(/\D/g, '')}`
-                            : `+55${referralNotificationInfo.indicatorPhone.replace(/\D/g, '')}`)
-                        : ''
+                      formatWhatsAppPhone(referralNotificationInfo.indicatorPhone)
                     )}&text=${encodeURIComponent(
                       `Olá, *${referralNotificationInfo.indicatorName.split(' ')[0]}*! Boas notícias! 🎉\n\nSeu amigo(a) *${referralNotificationInfo.indicatedName}* acabou de realizar uma compra de balões e personalizados na *Oxente Festeje* usando seu código de indicação! 😍🎈\n\nCom isso, você acumulou mais *+5% de desconto* para sua próxima compra ou festa (podendo acumular até *15% de desconto total*)! Seus descontos foram creditados no seu cadastro. Muito obrigado por nos indicar! ❤️`
                     )}`}
@@ -2520,24 +2511,9 @@ Muito obrigado pela preferência! Oxente Festeje 🎈
                     id="sale-client-phone"
                     type="tel"
                     value={telefoneCliente}
-                    onChange={(e) => {
-                      const val = e.target.value.replace(/\D/g, '');
-                      let formatted = val;
-                      if (val.length > 0) {
-                        if (val.length <= 2) {
-                          formatted = `(${val}`;
-                        } else if (val.length <= 6) {
-                          formatted = `(${val.substring(0, 2)}) ${val.substring(2)}`;
-                        } else if (val.length <= 10) {
-                          formatted = `(${val.substring(0, 2)}) ${val.substring(2, 6)}-${val.substring(6)}`;
-                        } else {
-                          formatted = `(${val.substring(0, 2)}) ${val.substring(2, 7)}-${val.substring(7, 11)}`;
-                        }
-                      }
-                      setTelefoneCliente(formatted);
-                    }}
+                    onChange={(e) => setTelefoneCliente(formatPhoneInput(e.target.value))}
                     className="w-full pl-10 pr-4 py-2.5 bg-black border border-zinc-800 rounded-xl focus:outline-none focus:ring-2 focus:ring-brand-pink/50 focus:border-brand-pink text-zinc-100 text-sm placeholder-zinc-650"
-                    placeholder="Ex: (83) 98885-9302"
+                    placeholder="Ex: (83) 98885-9302 ou +351 914 006 432"
                   />
                 </div>
               </div>
@@ -4163,24 +4139,9 @@ Muito obrigado pela preferência! Oxente Festeje 🎈
                       id="edit-phone"
                       type="tel"
                       value={editTelefone}
-                      onChange={(e) => {
-                        const val = e.target.value.replace(/\D/g, '');
-                        let formatted = val;
-                        if (val.length > 0) {
-                          if (val.length <= 2) {
-                            formatted = `(${val}`;
-                          } else if (val.length <= 6) {
-                            formatted = `(${val.substring(0, 2)}) ${val.substring(2)}`;
-                          } else if (val.length <= 10) {
-                            formatted = `(${val.substring(0, 2)}) ${val.substring(2, 6)}-${val.substring(6)}`;
-                          } else {
-                            formatted = `(${val.substring(0, 2)}) ${val.substring(2, 7)}-${val.substring(7, 11)}`;
-                          }
-                        }
-                        setEditTelefone(formatted);
-                      }}
+                      onChange={(e) => setEditTelefone(formatPhoneInput(e.target.value))}
                       className="w-full px-3 py-2.5 bg-black border border-zinc-800 rounded-lg focus:outline-none focus:ring-1 focus:ring-brand-pink/50 text-zinc-100 text-xs font-mono"
-                      placeholder="Ex: (83) 98885-9302"
+                      placeholder="Ex: (83) 98885-9302 ou +351 914 006 432"
                     />
                   </div>
                 </div>

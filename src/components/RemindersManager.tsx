@@ -47,6 +47,7 @@ import { Sale, StoreInfo, Product, findMatchingProduct, detectProductCategoryGro
 import { WhatsAppNotifier } from './WhatsAppNotifier';
 import { Receipt } from './Receipt';
 import { playAppSound } from '../lib/audio';
+import { formatWhatsAppPhone } from '../utils/phoneInput';
 
 interface RemindersManagerProps {
   sales: Sale[];
@@ -4970,8 +4971,7 @@ export function RemindersManager({ sales, products = [], storeInfo, onUpdateSale
                 const isContacted = contactedSaleIds.includes(sale.id);
                 
                 // Construct premium customized message
-                const phoneOnly = sale.telefoneCliente ? sale.telefoneCliente.replace(/\D/g, '') : '';
-                const finalPhone = (phoneOnly.length === 10 || phoneOnly.length === 11) ? `55${phoneOnly}` : phoneOnly;
+                const finalPhone = formatWhatsAppPhone(sale.telefoneCliente);
                 
                 const pedNumber = sale.numeroPedido || sale.id.substring(0, 5).toUpperCase();
                 const pastDateFormatted = pastDate.toLocaleDateString('pt-BR');
@@ -5266,10 +5266,7 @@ Funciona assim:
 
 Dê desconto para os seus amigos e ganhe até 15% de desconto total na sua próxima compra da Oxente! 🥳🎈`;
 
-                      const cleanPhone = ind.indicatorPhone.replace(/\D/g, '');
-                      const formattedPhoneForWA = cleanPhone.length > 0
-                        ? (cleanPhone.startsWith('55') ? `+${cleanPhone}` : `+55${cleanPhone}`)
-                        : '';
+                      const formattedPhoneForWA = formatWhatsAppPhone(ind.indicatorPhone);
 
                       const shareWhatsappUrl = `https://api.whatsapp.com/send?phone=${encodeURIComponent(formattedPhoneForWA)}&text=${encodeURIComponent(inviteMessage)}`;
 

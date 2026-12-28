@@ -9,6 +9,7 @@ import { Sale, StoreInfo, Product, PaymentMethod } from '../types';
 import { motion, AnimatePresence } from 'motion/react';
 import { playAppSound } from '../lib/audio';
 import { Receipt } from './Receipt';
+import { formatWhatsAppPhone } from '../utils/phoneInput';
 
 interface SchedulingManagerProps {
   products: Product[];
@@ -89,8 +90,8 @@ export function SchedulingManager({ products, sales, storeInfo, onUpdateSale, on
   // Helper to open WhatsApp
   const handleOpenWhatsApp = (sale: Sale) => {
     if (!sale.telefoneCliente) return;
-    const cleanPh = sale.telefoneCliente.replace(/\D/g, '');
-    const numToUse = cleanPh.startsWith('55') ? cleanPh : `55${cleanPh}`;
+    const numToUse = formatWhatsAppPhone(sale.telefoneCliente);
+    if (!numToUse) return;
     
     const storeName = storeInfo.nome || 'Ateliê Oxente Festeje';
     const pedidoNum = sale.numeroPedido || sale.id.substring(0, 5).toUpperCase();

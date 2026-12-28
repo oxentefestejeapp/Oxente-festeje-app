@@ -1,6 +1,7 @@
 import React, { useState, useMemo } from 'react';
 import { MessageSquare, Search, Phone, User, Send, FileText, Settings, Plus, Trash2, RotateCcw, Check, X } from 'lucide-react';
 import { Sale, StoreInfo } from '../types';
+import { formatPhoneInput, formatWhatsAppPhone } from '../utils/phoneInput';
 
 interface MessageTemplate {
   id: string;
@@ -250,13 +251,7 @@ export function WhatsAppWebTab({ sales, storeInfo }: WhatsAppWebTabProps) {
   };
 
   const handleSendAndLaunch = () => {
-    const cleanPhone = selectedPhone.replace(/\D/g, '');
-    let finalPhone = cleanPhone;
-    if (cleanPhone.length > 0) {
-      if (!cleanPhone.startsWith('55') && (cleanPhone.length === 10 || cleanPhone.length === 11)) {
-        finalPhone = `55${cleanPhone}`;
-      }
-    }
+    const finalPhone = formatWhatsAppPhone(selectedPhone);
     
     const encodedText = encodeURIComponent(customMessage);
     const isMobile = /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(navigator.userAgent);
@@ -326,12 +321,12 @@ export function WhatsAppWebTab({ sales, storeInfo }: WhatsAppWebTabProps) {
               </div>
               
               <div className="space-y-1">
-                <span className="text-[9px] text-zinc-500 font-bold tracking-wide uppercase font-mono">Telefone (DDD + Número)</span>
+                <span className="text-[9px] text-zinc-500 font-bold tracking-wide uppercase font-mono">Telefone (DDD ou +DDI)</span>
                 <input
-                  type="text"
-                  placeholder="Tel (DDD + Número)"
+                  type="tel"
+                  placeholder="Ex: (83) 98885-9302 ou +351 914 006 432"
                   value={selectedPhone}
-                  onChange={(e) => setSelectedPhone(e.target.value)}
+                  onChange={(e) => setSelectedPhone(formatPhoneInput(e.target.value))}
                   className="px-3.5 py-2.5 bg-zinc-905 border border-zinc-850 hover:border-zinc-800 focus:border-brand-pink rounded-xl text-xs tracking-wide text-zinc-100 placeholder-zinc-650 focus:ring-1 focus:ring-brand-pink focus:outline-hidden transition-all font-mono font-medium w-full"
                 />
               </div>

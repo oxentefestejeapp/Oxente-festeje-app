@@ -10,6 +10,7 @@ import { Html5Qrcode } from 'html5-qrcode';
 import { Sale, StoreInfo } from '../types';
 import { playAppSound } from '../lib/audio';
 import { WhatsAppNotifier } from './WhatsAppNotifier';
+import { formatWhatsAppPhone } from '../utils/phoneInput';
 
 interface QrScannerTabProps {
   sales: Sale[];
@@ -182,14 +183,7 @@ Sábados de 8:30h às 12h
   };
 
   const getWhatsAppLink = (sale: Sale, mode: 'pronto' | 'entregue') => {
-    const phone = sale.telefoneCliente || '';
-    const cleanPhone = phone.replace(/\D/g, '');
-    let finalPhone = cleanPhone;
-    if (cleanPhone.length > 0) {
-      if (!cleanPhone.startsWith('55') && (cleanPhone.length === 10 || cleanPhone.length === 11)) {
-        finalPhone = `55${cleanPhone}`;
-      }
-    }
+    const finalPhone = formatWhatsAppPhone(sale.telefoneCliente);
     const encodedText = encodeURIComponent(getRawMessageText(sale, mode));
     return `whatsapp://send?phone=${finalPhone}&text=${encodedText}`;
   };
